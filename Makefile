@@ -42,7 +42,7 @@ FST_PROOFS := src/Tls.Sequence.fst src/Tls.ReceiveHistory.fst src/Tls.SocketIngr
   src/Tls.P256Prime.fst src/Tls.P256Group.fst src/Tls.P256PointEncoding.fst src/Tls.P256Signing.fst \
   src/Tls.PeerCertificate.fst src/Tls.PeerCredential.fst src/Tls.Trace.fst \
   src/Tls.HttpReply.fst src/Tls.HttpTrace.fst src/Tls.NativeReceive.fst src/Tls.NativeEpoch.fst \
-  src/Tls.TerminalEpoch.fst src/Tls.WakeEpoch.fst \
+  src/Tls.TerminalEpoch.fst src/Tls.WakeEpoch.fst src/Tls.HandshakeWake.fst \
   src/Tls.PeerHandshake.fst src/Tls.PinnedPeer.fst
 CC ?= gcc
 OBJDUMP ?= objdump

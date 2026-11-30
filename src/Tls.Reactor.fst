@@ -129,6 +129,11 @@ let driving_uses_selected_action (#at:nat) (#before #after:state)
        | App.Input _ _ | App.Parse _ | App.ParseFailed | App.Seal | App.SealFailed
        | App.RetireKeepAlive | App.RetireAndClose _ -> ())
 
+noextract type guarded_action (at:nat) (before after:state) =
+  step:transition at before after{driving before /\ not (readiness step) /\
+    transition_action step == Some (action before) /\
+    (driving after ==> Driver.precedes (socket before).drive (socket after).drive)}
+
 (* A wake ends at its first non-driving state. The observations at the end
    are built by extending the supplied history with these exact steps. *)
 noextract type wake_steps (#initial_time:nat) (#initial:state) (prior:observations initial_time initial)
@@ -136,9 +141,7 @@ noextract type wake_steps (#initial_time:nat) (#initial:state) (prior:observatio
   | Parked : stopped:unit{not (driving initial)} -> wake_steps prior initial_time initial prior
   | Continue :
       at:nat{initial_time <= at} -> next:state ->
-      step:transition at initial next{driving initial /\ not (readiness step) /\
-        transition_action step == Some (action initial) /\
-        (driving next ==> Driver.precedes (socket initial).drive (socket next).drive)} ->
+      step:guarded_action at initial next ->
       #later:nat -> #after:state -> #seen:observations later after ->
       wake_steps (advance prior at step) later after seen -> wake_steps prior later after seen
 

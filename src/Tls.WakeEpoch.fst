@@ -3,7 +3,6 @@ module Tls.WakeEpoch
 module App = Tls.ApplicationDriver
 module AppBytes = Tls.ApplicationBytes
 module B = LowStar.Buffer
-module Driver = Tls.DriverProgress
 module HS = FStar.HyperStack
 module Hs = Tls.HandshakeDriver
 module Http = Tls.HttpTrace
@@ -165,9 +164,7 @@ noextract type wake_reports (model:Trace.handshake_model)
         (Reactor.Parked #start #before #prior stopped) native native
   | RecordAction :
       at:nat{start <= at} -> next:Reactor.state ->
-      step:Reactor.transition at before next{Reactor.driving before /\ not (Reactor.readiness step) /\
-        Reactor.transition_action step == Some (Reactor.action before) /\
-        (Reactor.driving next ==> Driver.precedes (Reactor.socket before).drive (Reactor.socket next).drive)} ->
+      step:Reactor.guarded_action at before next ->
       native:state_bytes -> next_native:option state_bytes ->
       application_report model prior at native step next_native ->
       #end_time:nat -> #after:Reactor.state -> #seen:Reactor.observations end_time after ->
