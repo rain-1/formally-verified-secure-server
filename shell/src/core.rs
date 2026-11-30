@@ -1,14 +1,12 @@
 // The hand-written ABI boundary for the extracted Low* core.
 use std::io;
-use std::ops::Range;
 use std::sync::OnceLock;
 
 use crate::site::Site;
+use crate::socket_io::Reply;
+use crate::tls_input::{ReceiveGate, Record, RECORD_OUTPUT_CAP, REQUEST_CAP};
 
-pub const REQUEST_CAP: usize = 8192;
 pub const HEADER_CAP: usize = 4096;
-pub const RECORD_INPUT_CAP: usize = 16700;
-pub const RECORD_OUTPUT_CAP: usize = 20480;
 pub const MAX_PLAINTEXT: usize = 16384;
 pub const MAX_CHAIN: usize = 12000;
 const STATE_LEN: usize = 512;
@@ -57,13 +55,6 @@ fn invalid_result() -> io::Error {
         io::ErrorKind::InvalidData,
         "invalid result from verified core",
     )
-}
-
-pub struct Reply {
-    pub consumed: usize,
-    pub header_len: usize,
-    pub body: Range<usize>,
-    pub close: bool,
 }
 
 pub fn request(
@@ -134,6 +125,19 @@ pub struct Credentials {
     aes_ok: bool,
 }
 
+fn aes_backend_available() -> bool {
+    static AES_OK: OnceLock<bool> = OnceLock::new();
+    // Match the feature check in EverCrypt's one-shot AES-GCM entry points.
+    *AES_OK.get_or_init(|| unsafe {
+        EverCrypt_AutoConfig2_init();
+        EverCrypt_AutoConfig2_has_aesni()
+            && EverCrypt_AutoConfig2_has_pclmulqdq()
+            && EverCrypt_AutoConfig2_has_sse()
+            && EverCrypt_AutoConfig2_has_avx()
+            && EverCrypt_AutoConfig2_has_movbe()
+    })
+}
+
 impl Credentials {
     pub fn new(chain: Vec<u8>, key: Box<Secret<32>>) -> io::Result<Self> {
         if chain.is_empty() || chain.len() > MAX_CHAIN {
@@ -156,17 +160,11 @@ impl Credentials {
                 "TLS key is invalid or does not match the leaf certificate",
             ));
         }
-        static AES_OK: OnceLock<bool> = OnceLock::new();
-        // Match the feature check in EverCrypt's one-shot AES-GCM entry points.
-        let aes_ok = *AES_OK.get_or_init(|| unsafe {
-            EverCrypt_AutoConfig2_init();
-            EverCrypt_AutoConfig2_has_aesni()
-                && EverCrypt_AutoConfig2_has_pclmulqdq()
-                && EverCrypt_AutoConfig2_has_sse()
-                && EverCrypt_AutoConfig2_has_avx()
-                && EverCrypt_AutoConfig2_has_movbe()
-        });
-        Ok(Self { chain, key, aes_ok })
+        Ok(Self {
+            chain,
+            key,
+            aes_ok: aes_backend_available(),
+        })
     }
 
     pub fn aes_ok(&self) -> bool {
@@ -174,91 +172,65 @@ impl Credentials {
     }
 }
 
-pub struct TlsState {
+pub struct TlsState<'cred> {
+    credentials: &'cred Credentials,
     state: Secret<STATE_LEN>,
     transcript: Box<[u8; TRANSCRIPT_LEN]>,
+    receive: ReceiveGate,
 }
 
-pub enum Disposition {
-    Continue,
-    Fatal,
-    PeerClosed,
-}
-
-pub struct Record {
-    pub consumed: usize,
-    pub output: usize,
-    pub app: usize,
-    pub disposition: Disposition,
-}
-
-impl TlsState {
-    pub fn new(credentials: &Credentials) -> Self {
+impl<'cred> TlsState<'cred> {
+    pub fn new(credentials: &'cred Credentials) -> Self {
         let mut state = Secret([0; STATE_LEN]);
         // The state array matches Tls.State.stb.
         unsafe { Tls_Conn_init(state.0.as_mut_ptr(), u8::from(credentials.aes_ok)) };
         Self {
+            credentials,
             state,
             transcript: Box::new([0; TRANSCRIPT_LEN]),
+            receive: ReceiveGate::default(),
         }
     }
 
     pub fn input(
         &mut self,
-        credentials: &Credentials,
         input: &[u8],
         out: &mut [u8; RECORD_OUTPUT_CAP],
         app: &mut [u8],
     ) -> io::Result<Record> {
-        if input.len() > RECORD_INPUT_CAP || app.len() > REQUEST_CAP {
-            return Err(invalid_result());
-        }
-        let mut random = Secret([0; 96]);
-        if self.state.0[0] == 0 {
-            // Tls.State.o_phase: waiting for ClientHello.
-            crate::linux::fill_random(&mut random.0)?;
-        }
-        let mut result = [0; 4];
-        // Fixed arrays enforce the state, transcript, key, random, and output
-        // lengths. The independently owned immutable inputs and exclusive
-        // mutable borrows enforce the core's buffer-disjointness requirements.
-        unsafe {
-            Tls_Conn_input(
-                self.state.0.as_mut_ptr(),
-                self.transcript.as_mut_ptr(),
-                credentials.chain.as_ptr(),
-                credentials.chain.len() as u32,
-                credentials.key.0.as_ptr(),
-                random.0.as_ptr(),
-                input.as_ptr(),
-                input.len() as u32,
-                out.as_mut_ptr(),
-                app.as_mut_ptr(),
-                app.len() as u32,
-                result.as_mut_ptr(),
-            );
-        }
-        let [consumed, output, produced, disposition] = result;
-        let (consumed, output, produced) = (consumed as usize, output as usize, produced as usize);
-        let disposition = match disposition {
-            0 => Disposition::Continue,
-            1 => Disposition::Fatal,
-            2 => Disposition::PeerClosed,
-            _ => return Err(invalid_result()),
-        };
-        if consumed > input.len()
-            || output > out.len()
-            || produced > app.len()
-            || (consumed == 0
-                && (output != 0 || produced != 0 || !matches!(disposition, Disposition::Continue)))
-        {
-            return Err(invalid_result());
-        }
-        Ok(Record {
-            consumed,
-            output,
-            app: produced,
-            disposition,
+        let Self {
+            credentials,
+            state,
+            transcript,
+            receive,
+        } = self;
+        receive.input(input.len(), app.len(), || {
+            let mut random = Secret([0; 96]);
+            if state.0[0] == 0 {
+                // Tls.State.o_phase: waiting for ClientHello.
+                crate::linux::fill_random(&mut random.0)?;
+            }
+            let mut result = [0; 4];
+            // Fixed arrays enforce the state, transcript, key, random, and output
+            // lengths. The independently owned immutable inputs and exclusive
+            // mutable borrows enforce the core's buffer-disjointness requirements.
+            unsafe {
+                Tls_Conn_input(
+                    state.0.as_mut_ptr(),
+                    transcript.as_mut_ptr(),
+                    credentials.chain.as_ptr(),
+                    credentials.chain.len() as u32,
+                    credentials.key.0.as_ptr(),
+                    random.0.as_ptr(),
+                    input.as_ptr(),
+                    input.len() as u32,
+                    out.as_mut_ptr(),
+                    app.as_mut_ptr(),
+                    app.len() as u32,
+                    result.as_mut_ptr(),
+                );
+            }
+            Ok(result)
         })
     }
 
@@ -289,11 +261,35 @@ impl TlsState {
 
     pub fn close(&mut self, out: &mut [u8; RECORD_OUTPUT_CAP]) -> io::Result<usize> {
         // The output is disjoint from the state and has at least 24 bytes.
+        let plaintext = self.phase() == 0;
         let n =
             unsafe { Tls_Conn_close_notify(self.state.0.as_mut_ptr(), out.as_mut_ptr()) } as usize;
-        if n > 24 {
+        let valid = if plaintext {
+            n == 7
+        } else {
+            matches!(n, 0 | 24)
+        };
+        if !valid {
             return Err(invalid_result());
         }
         Ok(n)
+    }
+
+    pub fn phase(&self) -> u8 {
+        self.state.0[0]
+    }
+
+    pub(crate) fn aes_enabled(&self) -> bool {
+        self.credentials.aes_ok()
+    }
+
+    pub(crate) fn cipher_suite(&self) -> Option<u8> {
+        // Tls.State.o_suite can hold a tentative value during ClientHello.
+        // It is negotiated only after the first server flight succeeds.
+        matches!(self.phase(), 1 | 2).then(|| self.state.0[245])
+    }
+
+    pub(crate) fn receive_gate_open(&self) -> bool {
+        self.receive.is_open()
     }
 }

@@ -14,6 +14,9 @@ TLS 1.3 only (no 1.2, by decision). Suites: `TLS_AES_128_GCM_SHA256` (needs AES-
 `TLS_CHACHA20_POLY1305_SHA256`; the first one the client lists that we support wins (honours client preference).
 Key exchange x25519. Server certificate: ECDSA P-256 (`ecdsa_secp256r1_sha256`), chain <= 12000 bytes.
 ALPN: `http/1.1` (clients offering only `h2` get a `no_application_protocol` alert).
+
+Each server write epoch can protect up to 2²⁴ records with AES-128-GCM or 2⁴⁸ records with ChaCha20-Poly1305. Protected handshake, application, and alert records all count in the epoch that protects them. When a response needs another record after exhaustion, the connection closes. The receive side retains its 2⁴⁸ sequence guard. [TLS 1.3 key-usage limits](https://www.rfc-editor.org/rfc/rfc9846.html#section-5.5)
+
 Not implemented: HelloRetryRequest (a client that sends no x25519 key share is rejected with handshake_failure),
 `TLS_AES_256_GCM_SHA384`, secp256r1 key exchange, resumption/tickets, 0-RTT, client certificates, KeyUpdate, OCSP stapling.
 Practical effect: all current mainstream browsers, curl, OpenSSL, Go, Java 11+, Python and Windows Schannel (AES-128-GCM)

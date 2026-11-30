@@ -44,10 +44,18 @@ val fatal : st:stb -> desc:U8.t -> out:ibuf{B.length out = 20480} -> res:resb ->
      (ensures fun h0 _ h1 -> B.modifies (B.loc_union (B.loc_union (B.loc_buffer st) (B.loc_buffer out)) (B.loc_buffer res)) h0 h1 /\
         result_bounds (B.as_seq h1 res) (U32.v consumed) 0 /\
         S.index (B.as_seq h1 res) 0 == consumed /\
-        S.index (B.as_seq h1 res) 3 == 1ul /\ phase_at h1 st == phase_at h0 st)
+        S.index (B.as_seq h1 res) 3 == 1ul /\
+        phase_at h1 st == phase_at h0 st /\
+        B.get h1 st (U32.v o_suite) == B.get h0 st (U32.v o_suite) /\
+        alert_output h0 st 2uy desc (B.as_seq h1 out) (U32.v (B.get h1 res 1)) h1)
 let fatal st desc out res consumed =
+  let h0 = get () in
   let n = send_alert st 2uy desc out in
-  set_res res consumed n 0ul 1ul
+  let alerted = get () in
+  set_res res consumed n 0ul 1ul;
+  let after = get () in
+  assert (B.as_seq after st == B.as_seq alerted st /\ B.as_seq after out == B.as_seq alerted out);
+  assert (alert_output h0 st 2uy desc (B.as_seq after out) (U32.v n) after)
 
 (* decrypt the record at inp (header 5 bytes + rlen body) with the client keys.
    0xFFFFFFFF = open rejected, 0xFFFFFFFE = malformed; else content length (type in ty[0]) *)
@@ -62,16 +70,83 @@ noextract let read_record_ready (h:HS.mem) (st:stb) : prop =
   record_backend_available (B.get h st (U32.v o_suite)) /\
   B.get h st (U32.v o_cseq) == 0uy /\ B.get h st (U32.v o_cseq + 1) == 0uy
 
+noextract let record_authentication_failed (h:HS.mem) (st:stb) (wire:Spec.bytes)
+    (rtype:U8.t) (rlen:nat{rlen <= 16640 /\ 5 + rlen <= S.length wire}) : prop =
+  rtype == 23uy /\ rlen >= 17 /\ read_record_ready h st /\
+  incoming_plaintext h st wire rlen == None
+
 noextract let inner_type (plain:Spec.bytes) (n:nat) (content_type:U8.t) : prop =
   n < S.length plain /\ S.index plain n == content_type /\ content_type <> 0uy /\
   (forall (j:nat). n < j /\ j < S.length plain ==> S.index plain j == 0uy)
+
+noextract let application_record_ready (h:HS.mem) (st:stb) (wire:Spec.bytes)
+    (rtype:U8.t) (rlen:nat{rlen <= 16640 /\ 5 + rlen <= S.length wire}) (capacity:nat) : prop =
+  rtype == 23uy /\ rlen >= 17 /\ read_record_ready h st /\
+  (match incoming_plaintext h st wire rlen with
+   | None -> False
+   | Some plain -> exists (n:nat). n <= capacity /\ inner_type plain n 23uy)
+
+noextract type application_rejection_reason =
+  | UnexpectedOuterRecord
+  | ProtectedOpenRejected
+  | EmptyInnerPlaintext
+  | ApplicationBufferTooSmall
+  | UnexpectedInnerContentType
+
+noextract let rejection_alert (reason:application_rejection_reason) : U8.t =
+  match reason with
+  | ProtectedOpenRejected -> 20uy
+  | ApplicationBufferTooSmall -> 22uy
+  | _ -> 10uy
+
+noextract let rejection_consumes_sequence (reason:application_rejection_reason) : bool =
+  match reason with
+  | UnexpectedOuterRecord | ProtectedOpenRejected -> false
+  | _ -> true
+
+noextract let rejected_opened_content (reason:application_rejection_reason) (plain:Spec.bytes)
+    (capacity:nat) : prop =
+  match reason with
+  | EmptyInnerPlaintext -> forall (j:nat). j < S.length plain ==> S.index plain j == 0uy
+  | ApplicationBufferTooSmall -> exists (n:nat). n > capacity /\ inner_type plain n 23uy
+  | UnexpectedInnerContentType ->
+      exists (n:nat) (t:U8.t). t <> 21uy /\ t <> 23uy /\ inner_type plain n t
+  | _ -> False
+
+noextract let application_rejection_cause (h:HS.mem) (st:stb) (wire:Spec.bytes)
+    (rtype:U8.t) (rlen:nat{rlen <= 16640 /\ 5 + rlen <= S.length wire}) (capacity:nat)
+    (reason:application_rejection_reason) : prop =
+  rtype <> 21uy /\
+  (if rtype <> 23uy || rlen < 17 then reason == UnexpectedOuterRecord
+   else if reason = ProtectedOpenRejected then
+     ~ (read_record_ready h st) \/ incoming_plaintext h st wire rlen == None
+   else read_record_ready h st /\
+     (match incoming_plaintext h st wire rlen with
+      | None -> False
+      | Some plain -> rejected_opened_content reason plain capacity))
+
+noextract let application_rejection_effect (before opened after:state_bytes)
+    (out:Spec.bytes{S.length out >= 24}) (written:nat) (reason:application_rejection_reason) : prop =
+  (if rejection_consumes_sequence reason then
+     state_preserved_except before opened 180 188 /\
+     incremented_prefix (S.slice before 180 188) (S.slice opened 180 188) 8
+   else opened == before) /\
+  alert_state_output opened after 2uy (rejection_alert reason) out written
+
+[@@"opaque_to_smt"]
+noextract let rejected_application_record (before:HS.mem) (st:stb) (after:state_bytes) (wire:Spec.bytes)
+    (rtype:U8.t) (rlen:nat{rlen <= 16640 /\ 5 + rlen <= S.length wire}) (capacity:nat)
+    (out:Spec.bytes{S.length out >= 24}) (written:nat) : prop =
+  exists (reason:application_rejection_reason) (opened:state_bytes).
+    application_rejection_cause before st wire rtype rlen capacity reason /\
+    application_rejection_effect (B.as_seq before st) opened after out written reason
 
 (* Status 2 has two distinct provenances. A plaintext outer Alert requests
    transport shutdown. A protected inner Alert passed the record open; this
    driver accepts its type without parsing the alert payload. *)
 noextract let application_record_result (h0 h1:HS.mem) (st:stb) (inp:Spec.bytes)
     (rtype:U8.t) (rlen:nat{rlen <= 16640 /\ 5 + rlen <= S.length inp})
-    (out:ibuf) (app:ibuf) (res:resb) : prop =
+    (out:ibuf{B.length out >= 24}) (app:ibuf) (res:resb) : prop =
   let result = B.as_seq h1 res in
   let sent = U32.v (S.index result 1) in
   let delivered = U32.v (S.index result 2) in
@@ -82,7 +157,7 @@ noextract let application_record_result (h0 h1:HS.mem) (st:stb) (inp:Spec.bytes)
   (rtype == 21uy ==> status == 2) /\
   (rtype <> 21uy /\ (rtype <> 23uy \/ rlen < 17) ==> status == 1) /\
   (if status = 0 then
-     rtype == 23uy /\ rlen >= 17 /\ sent == 0 /\
+     rtype == 23uy /\ rlen >= 17 /\ sent == 0 /\ read_record_ready h0 st /\
      (match incoming_plaintext h0 st inp rlen with
       | None -> False
       | Some plain -> inner_type plain delivered 23uy /\
@@ -94,16 +169,43 @@ noextract let application_record_result (h0 h1:HS.mem) (st:stb) (inp:Spec.bytes)
      B.as_seq h1 out == B.as_seq h0 out
    else
      delivered == 0 /\ B.as_seq h1 app == B.as_seq h0 app /\
+     (status = 1 ==> rejected_application_record h0 st (B.as_seq h1 st) inp rtype rlen available
+         (B.as_seq h1 out) sent) /\
      (status = 2 ==>
        sent == 0 /\ B.as_seq h1 out == B.as_seq h0 out /\
        (if rtype = 21uy then B.as_seq h1 st == B.as_seq h0 st
-        else rtype == 23uy /\ rlen >= 17 /\
+        else rtype == 23uy /\ rlen >= 17 /\ read_record_ready h0 st /\
           (match incoming_plaintext h0 st inp rlen with
            | None -> False
            | Some plain -> exists (n:nat). inner_type plain n 21uy) /\
           incremented_prefix (state_slice h0 st (U32.v o_cseq) 8)
             (state_slice h1 st (U32.v o_cseq) 8) 8 /\
           state_preserved_except (B.as_seq h0 st) (B.as_seq h1 st) (U32.v o_cseq) (U32.v o_cseq + 8))))
+
+private let certify_fatal_application_result (before opened after:HS.mem) (st:stb) (wire:Spec.bytes)
+    (rtype:U8.t) (rlen:nat{rlen <= 16640 /\ 5 + rlen <= S.length wire})
+    (out:ibuf{B.length out >= 24}) (app:ibuf) (res:resb) (reason:application_rejection_reason)
+  : Lemma
+      (requires
+        phase_at after st == phase_at before st /\
+        U32.v (B.get after res 0) == 5 + rlen /\ B.get after res 2 == 0ul /\ B.get after res 3 == 1ul /\
+        B.as_seq after app == B.as_seq before app /\
+        application_rejection_cause before st wire rtype rlen (B.length app) reason /\
+        application_rejection_effect (B.as_seq before st) (B.as_seq opened st) (B.as_seq after st)
+          (B.as_seq after out) (U32.v (B.get after res 1)) reason)
+      (ensures application_record_result before after st wire rtype rlen out app res) =
+  let before_state = B.as_seq before st in
+  let after_state = B.as_seq after st in
+  let output = B.as_seq after out in
+  let written = U32.v (B.get after res 1) in
+  let capacity = B.length app in
+  let effects (kind:application_rejection_reason) (s:state_bytes) =
+    application_rejection_cause before st wire rtype rlen capacity kind /\
+    application_rejection_effect before_state s after_state output written kind in
+  FStar.Classical.exists_intro (effects reason) (B.as_seq opened st);
+  FStar.Classical.exists_intro (fun kind -> exists (s:state_bytes). effects kind s) reason;
+  reveal_opaque (`%rejected_application_record)
+    (rejected_application_record before st after_state wire rtype rlen capacity output written)
 
 private val record_content_type : inner:ibuf -> il:U32.t{U32.v il <= B.length inner /\ U32.v il <= 16640}
   -> ty:ibuf{B.length ty = 1}
@@ -132,12 +234,14 @@ val open_rec : st:stb -> inp:ibuf -> rlen:U32.t{U32.v rlen >= 17 /\ U32.v rlen <
      (requires fun h -> B.live h st /\ B.live h inp /\ B.live h inner /\ B.live h ty /\ B.disjoint st inp /\ B.disjoint st inner /\ B.disjoint st ty /\ B.disjoint inp inner /\ B.disjoint inp ty /\ B.disjoint inner ty)
      (ensures fun h0 r h1 -> B.modifies (B.loc_union (B.loc_union (B.loc_buffer st) (B.loc_buffer inner)) (B.loc_buffer ty)) h0 h1 /\
         phase_at h1 st == phase_at h0 st /\
+        B.get h1 st (U32.v o_suite) == B.get h0 st (U32.v o_suite) /\
         S.slice (B.as_seq h1 st) 0 180 == S.slice (B.as_seq h0 st) 0 180 /\
         S.slice (B.as_seq h1 st) 188 512 == S.slice (B.as_seq h0 st) 188 512 /\
         (r == 4294967295ul ==> B.as_seq h1 st == B.as_seq h0 st) /\
         (read_record_ready h0 st /\ r == 4294967295ul ==>
            incoming_plaintext h0 st (B.as_seq h0 inp) (U32.v rlen) == None) /\
         (r <> 4294967295ul ==>
+           read_record_ready h0 st /\
            incoming_plaintext h0 st (B.as_seq h0 inp) (U32.v rlen) ==
              Some (S.slice (B.as_seq h1 inner) 0 (U32.v rlen - 16)) /\
            incremented_prefix (state_slice h0 st (U32.v o_cseq) 8) (state_slice h1 st (U32.v o_cseq) 8) 8) /\
@@ -149,7 +253,7 @@ val open_rec : st:stb -> inp:ibuf -> rlen:U32.t{U32.v rlen >= 17 /\ U32.v rlen <
            S.index (B.as_seq h1 ty) 0 <> 0uy /\
            (forall (j:nat). U32.v r < j /\ j < U32.v rlen - 16 ==>
               S.index (B.as_seq h1 inner) j == 0uy)))
-#push-options "--split_queries always --z3rlimit 150"
+#push-options "--split_queries always --z3rlimit 600"
 let open_rec st inp rlen inner ty =
   let h0 = get () in
   push_frame ();
@@ -195,6 +299,7 @@ let open_rec st inp rlen inner ty =
         false
       end
       else begin
+        assert (read_record_ready h0 st);
         assert (incoming_plaintext h0 st (B.as_seq h0 inp) (U32.v rlen) == Some (B.as_seq hd innerb));
         assert (incremented_prefix (state_slice h0 st (U32.v o_cseq) 8) (B.as_seq hd seq) 8);
         B.blit seq 0ul st o_cseq 8ul;
@@ -212,6 +317,7 @@ let open_rec st inp rlen inner ty =
   assert (opened == false ==> B.as_seq before_pop st == B.as_seq h0 st);
   assert (opened == false /\ read_record_ready h0 st ==>
     incoming_plaintext h0 st (B.as_seq h0 inp) (U32.v rlen) == None);
+  assert (opened == true ==> read_record_ready h0 st);
   assert (S.slice (B.as_seq h0 st) 0 180 == S.slice (B.as_seq before_pop st) 0 180 /\
           S.slice (B.as_seq h0 st) 188 512 == S.slice (B.as_seq before_pop st) 188 512);
   assert (opened == true ==> incoming_plaintext h0 st (B.as_seq h0 inp) (U32.v rlen) ==
@@ -222,11 +328,19 @@ let open_rec st inp rlen inner ty =
   let hf = get () in
   assert (B.as_seq hf st == B.as_seq before_pop st /\ B.as_seq hf inner == B.as_seq before_pop inner /\
     B.as_seq hf ty == B.as_seq before_pop ty);
+  assert (phase_at hf st == phase_at h0 st);
+  S.lemma_index_slice (B.as_seq h0 st) 188 512 (U32.v o_suite - 188);
+  S.lemma_index_slice (B.as_seq hf st) 188 512 (U32.v o_suite - 188);
   if opened then begin
     let r = record_content_type inner il ty in
     let ht = get () in
     assert (B.as_seq ht inner == B.as_seq hf inner /\ B.as_seq ht st == B.as_seq hf st);
     assert (r <> 4294967295ul);
+    assert (phase_at ht st == phase_at h0 st /\ read_record_ready h0 st);
+    assert (incoming_plaintext h0 st (B.as_seq h0 inp) (U32.v rlen) ==
+      Some (S.slice (B.as_seq ht inner) 0 (U32.v il)));
+    assert (incremented_prefix (state_slice h0 st (U32.v o_cseq) 8)
+      (state_slice ht st (U32.v o_cseq) 8) 8);
     r
   end else 4294967295ul
 #pop-options
@@ -257,6 +371,8 @@ val run_ch : st:stb -> tr:trb -> chain:ibuf -> clen:U32.t{U32.v clen = B.length 
      (ensures fun h0 _ h1 -> B.modifies (B.loc_union (B.loc_union (B.loc_buffer st) (B.loc_buffer tr))
                                 (B.loc_union (B.loc_buffer out) (B.loc_buffer res))) h0 h1 /\
         result_bounds (B.as_seq h1 res) (5 + U32.v rlen) 0 /\
+        (B.get h1 res 3 <> 0ul ==> phase_at h1 st == phase_at h0 st) /\
+        U32.v (S.index (B.as_seq h1 res) 0) == 5 + U32.v rlen /\
         (server_flight_ready (S.slice (B.as_seq h0 inp) 5 (5 + U32.v rlen))
           (B.get h0 st (U32.v o_aesok) = 1uy) (B.as_seq h0 chain) (B.as_seq h0 pkey) (B.as_seq h0 rnd) ==>
           S.index (B.as_seq h1 res) 3 == 0ul) /\
@@ -303,6 +419,8 @@ val phase0 : st:stb -> tr:trb -> chain:ibuf -> clen:U32.t{U32.v clen = B.length 
      (ensures fun h0 _ h1 -> B.modifies (B.loc_union (B.loc_union (B.loc_buffer st) (B.loc_buffer tr))
                                 (B.loc_union (B.loc_buffer out) (B.loc_buffer res))) h0 h1 /\
         result_bounds (B.as_seq h1 res) (5 + U32.v rlen) 0 /\
+        (B.get h1 res 3 <> 0ul ==> phase_at h1 st == phase_at h0 st) /\
+        U32.v (S.index (B.as_seq h1 res) 0) == 5 + U32.v rlen /\
         (client_hello_record_ready (B.get h0 st (U32.v o_aesok) = 1uy) (B.as_seq h0 inp) rtype (U32.v rlen)
           (B.as_seq h0 chain) (B.as_seq h0 pkey) (B.as_seq h0 rnd) ==> S.index (B.as_seq h1 res) 3 == 0ul) /\
         (S.index (B.as_seq h1 res) 3 == 0ul ==>
@@ -342,7 +460,7 @@ noextract let client_finished_ready (h:HS.mem) (st:stb) (input:Spec.bytes)
     (rlen:nat{rlen <= 16640 /\ 5 + rlen <= S.length input}) : prop =
   read_record_ready h st /\ authenticated_client_finished h st input rlen
 
-private let unique_inner_type (plain:Spec.bytes) (a b:nat) (ta tb:U8.t)
+let unique_inner_type (plain:Spec.bytes) (a b:nat) (ta tb:U8.t)
     : Lemma (requires inner_type plain a ta /\ inner_type plain b tb)
             (ensures a == b /\ ta == tb) =
   if a < b then assert (S.index plain b == 0uy)
@@ -364,6 +482,8 @@ val check_cfin : st:stb -> inner:ibuf{B.length inner = 16640} -> out:ibuf{B.leng
      (requires fun h -> B.live h st /\ B.live h inner /\ B.live h out /\ B.live h res /\ B.disjoint st inner /\ B.disjoint st out /\ B.disjoint st res /\ B.disjoint inner out /\ B.disjoint inner res /\ B.disjoint out res)
      (ensures fun h0 _ h1 -> B.modifies (B.loc_union (B.loc_buffer st) (B.loc_union (B.loc_buffer out) (B.loc_buffer res))) h0 h1 /\
         result_bounds (B.as_seq h1 res) (U32.v consumed) 0 /\
+        S.index (B.as_seq h1 res) 0 == consumed /\
+        B.get h1 st (U32.v o_suite) == B.get h0 st (U32.v o_suite) /\
         (S.index (B.as_seq h1 res) 3 == 0ul <==>
            S.slice (B.as_seq h0 inner) 4 36 == expected_client_verify_data (B.as_seq h0 st)) /\
         phase_at h1 st ==
@@ -405,12 +525,37 @@ let check_cfin st inner out res consumed =
   end else fatal st 51uy out res consumed
 #pop-options
 
+noextract let compatibility_ccs_body (wire:Spec.bytes) (rtype:U8.t)
+    (rlen:nat{5 + rlen <= S.length wire}) : prop =
+  rtype == 20uy /\ rlen == 1 /\ S.index wire 5 == 1uy
+
+noextract let compatibility_ccs_record (wire:Spec.bytes) : prop =
+  S.length wire >= 6 /\ (let rlen = read_be16 wire 3 in
+    rlen == 1 /\ compatibility_ccs_body wire (S.index wire 0) rlen)
+
+noextract let compatibility_ccs_result (h:HS.mem) (res:resb) : prop =
+  B.get h res 0 == 6ul /\ B.get h res 1 == 0ul /\
+  B.get h res 2 == 0ul /\ B.get h res 3 == 0ul
+
 val phase1 : st:stb -> inp:ibuf -> rtype:U8.t -> rlen:U32.t{U32.v rlen <= 16640 /\ 5 + U32.v rlen <= B.length inp}
   -> out:ibuf{B.length out = 20480} -> res:resb
   -> Stack unit
      (requires fun h -> B.live h st /\ B.live h inp /\ B.live h out /\ B.live h res /\ B.disjoint st inp /\ B.disjoint st out /\ B.disjoint st res /\ B.disjoint inp out /\ B.disjoint inp res /\ B.disjoint out res)
      (ensures fun h0 _ h1 -> B.modifies (B.loc_union (B.loc_buffer st) (B.loc_union (B.loc_buffer out) (B.loc_buffer res))) h0 h1 /\
         result_bounds (B.as_seq h1 res) (5 + U32.v rlen) 0 /\
+        U32.v (S.index (B.as_seq h1 res) 0) == 5 + U32.v rlen /\
+        B.get h1 st (U32.v o_suite) == B.get h0 st (U32.v o_suite) /\
+        (S.index (B.as_seq h1 res) 3 == 0ul ==>
+          ((compatibility_ccs_body (B.as_seq h0 inp) rtype (U32.v rlen) /\
+            compatibility_ccs_result h1 res /\ phase_at h1 st == phase_at h0 st) \/
+           (rtype == 23uy /\ 53 <= U32.v rlen /\
+            authenticated_client_finished h0 st (B.as_seq h0 inp) (U32.v rlen) /\
+            client_finished_result (B.as_seq h0 st) (B.as_seq h1 st) (B.as_seq h1 res) (5 + U32.v rlen)))) /\
+        (compatibility_ccs_body (B.as_seq h0 inp) rtype (U32.v rlen) ==>
+          B.as_seq h1 st == B.as_seq h0 st /\ B.as_seq h1 out == B.as_seq h0 out /\
+          compatibility_ccs_result h1 res) /\
+        (record_authentication_failed h0 st (B.as_seq h0 inp) rtype (U32.v rlen) ==>
+          U32.v (B.get h1 res 0) == 5 + U32.v rlen /\ B.get h1 res 3 == 1ul) /\
         (rtype == 23uy /\ client_finished_ready h0 st (B.as_seq h0 inp) (U32.v rlen) ==>
           client_finished_result (B.as_seq h0 st) (B.as_seq h1 st) (B.as_seq h1 res) (5 + U32.v rlen)) /\
         (phase_at h1 st <> phase_at h0 st ==>
@@ -440,6 +585,8 @@ let phase1 st inp rtype rlen out res =
     let ty = B.alloca 0uy 1ul in
     let r = open_rec st inp rlen inner ty in
     let opened = get () in
+    assert (record_authentication_failed h0 st (B.as_seq h0 inp) rtype (U32.v rlen) ==>
+      r == 4294967295ul);
     let opened_finished () : Lemma
       (requires client_finished_ready h0 st (B.as_seq h0 inp) (U32.v rlen))
       (ensures r == 36ul /\ B.get opened ty 0 == 22uy /\ B.get opened inner 0 == 20uy /\
@@ -481,7 +628,7 @@ let phase1 st inp rtype rlen out res =
             S.index (B.as_seq checked res) 3 == 0ul);
           let certify () : Lemma
             (S.index (B.as_seq checked res) 3 == 0ul ==>
-             authenticated_client_finished h0 st (B.as_seq h0 inp) (U32.v rlen) /\
+             53 <= U32.v rlen /\ authenticated_client_finished h0 st (B.as_seq h0 inp) (U32.v rlen) /\
              client_finished_result (B.as_seq h0 st) (B.as_seq checked st) (B.as_seq checked res) (5 + U32.v rlen)) =
             if S.index (B.as_seq checked res) 3 = 0ul then begin
               let inner_bytes = B.as_seq opened inner in
@@ -514,47 +661,129 @@ val phase2 : st:stb -> inp:ibuf -> rtype:U8.t -> rlen:U32.t{U32.v rlen <= 16640 
      (ensures fun h0 _ h1 -> B.modifies (B.loc_union (B.loc_union (B.loc_buffer st) (B.loc_buffer app))
                                (B.loc_union (B.loc_buffer out) (B.loc_buffer res))) h0 h1 /\
         result_bounds (B.as_seq h1 res) (5 + U32.v rlen) (U32.v appcap) /\
+        B.get h1 st (U32.v o_suite) == B.get h0 st (U32.v o_suite) /\
+        (application_record_ready h0 st (B.as_seq h0 inp) rtype (U32.v rlen) (B.length app) ==>
+          S.index (B.as_seq h1 res) 3 == 0ul) /\
         application_record_result h0 h1 st (B.as_seq h0 inp) rtype (U32.v rlen) out app res)
-#push-options "--split_queries always"
+#push-options "--split_queries always --z3rlimit 550"
 let phase2 st inp rtype rlen out app appcap res =
   let h0 = get () in
   let consumed = U32.add 5ul rlen in
   if rtype = 21uy then set_res res consumed 0ul 0ul 2ul
-  else if rtype <> 23uy || U32.lt rlen 17ul then fatal st 10uy out res consumed
+  else if rtype <> 23uy || U32.lt rlen 17ul then begin
+    fatal st 10uy out res consumed;
+    let after = get () in
+    certify_fatal_application_result h0 h0 after st (B.as_seq h0 inp) rtype (U32.v rlen)
+      out app res UnexpectedOuterRecord
+  end
   else begin
     push_frame ();
     let inner = B.alloca 0uy 16640ul in
     let ty = B.alloca 0uy 1ul in
     let r = open_rec st inp rlen inner ty in
     let opened = get () in
+    let opened_application () : Lemma
+      (requires application_record_ready h0 st (B.as_seq h0 inp) rtype (U32.v rlen) (B.length app))
+      (ensures r <> 4294967295ul /\ r <> 4294967294ul /\
+        U32.v r <= B.length app /\ B.get opened ty 0 == 23uy) =
+      let bytes = B.as_seq opened inner in
+      let len = U32.v rlen - 16 in
+      let plain = S.slice bytes 0 len in
+      assert (r <> 4294967295ul);
+      let fits (n:nat) = n <= B.length app /\ inner_type plain n 23uy in
+      FStar.Classical.exists_elim
+        (r <> 4294967294ul /\ U32.v r <= B.length app /\ B.get opened ty 0 == 23uy)
+        #nat #fits () (fun n ->
+          S.lemma_index_slice bytes 0 len n;
+          assert (r <> 4294967294ul);
+          S.lemma_index_slice bytes 0 len (U32.v r);
+          unique_inner_type plain n (U32.v r) 23uy (B.get opened ty 0)) in
+    FStar.Classical.move_requires opened_application ();
     preserve_state_outside (B.as_seq h0 st) (B.as_seq opened st) 180 188;
-    if r = 4294967295ul then fatal st 20uy out res consumed
-    else if r = 4294967294ul then fatal st 10uy out res consumed
-    else begin
-      let t = B.index ty 0ul in
-      S.lemma_index_slice (B.as_seq opened inner) 0 (U32.v rlen - 16) (U32.v r);
-      assert (inner_type (S.slice (B.as_seq opened inner) 0 (U32.v rlen - 16)) (U32.v r) t);
-      if t = 23uy then begin
-        if U32.gt r appcap then fatal st 22uy out res consumed
-        else begin
-          let ib = B.sub inner 0ul r in
-          B.blit ib 0ul app 0ul r;
-          let copied = get () in
-          S.lemma_eq_intro (S.slice (B.as_seq copied app) 0 (U32.v r))
-            (S.slice (S.slice (B.as_seq opened inner) 0 (U32.v rlen - 16)) 0 (U32.v r));
-          S.lemma_eq_intro (S.slice (B.as_seq copied app) (U32.v r) (B.length app))
-            (S.slice (B.as_seq h0 app) (U32.v r) (B.length app));
-          set_res res consumed 0ul r 0ul
-        end
+    let writes = B.loc_union (B.loc_union (B.loc_buffer st) (B.loc_buffer app))
+                              (B.loc_union (B.loc_buffer out) (B.loc_buffer res)) in
+    [@@FStar.Attributes.inline_let]
+    let receive () : Stack unit
+      (requires fun h -> h == opened)
+      (ensures fun h _ after -> B.modifies writes h after /\
+        result_bounds (B.as_seq after res) (5 + U32.v rlen) (U32.v appcap) /\
+        B.get after st (U32.v o_suite) == B.get h0 st (U32.v o_suite) /\
+        (application_record_ready h0 st (B.as_seq h0 inp) rtype (U32.v rlen) (B.length app) ==>
+          S.index (B.as_seq after res) 3 == 0ul) /\
+        application_record_result h0 after st (B.as_seq h0 inp) rtype (U32.v rlen) out app res) =
+      if r = 4294967295ul then begin
+        fatal st 20uy out res consumed;
+        let after = get () in
+        certify_fatal_application_result h0 opened after st (B.as_seq h0 inp) rtype (U32.v rlen)
+          out app res ProtectedOpenRejected
       end
-      else if t = 21uy then set_res res consumed 0ul 0ul 2ul
-      else fatal st 10uy out res consumed
-    end;
-    pop_frame ()
+      else if r = 4294967294ul then begin
+        let all_padding () : Lemma
+          (application_rejection_cause h0 st (B.as_seq h0 inp) rtype (U32.v rlen) (B.length app)
+            EmptyInnerPlaintext) =
+          let bytes = B.as_seq opened inner in
+          let len = U32.v rlen - 16 in
+          let zero_at (j:nat) : Lemma (j < len ==> S.index (S.slice bytes 0 len) j == 0uy) =
+            if j < len then S.lemma_index_slice bytes 0 len j in
+          FStar.Classical.forall_intro zero_at in
+        all_padding ();
+        fatal st 10uy out res consumed;
+        let after = get () in
+        certify_fatal_application_result h0 opened after st (B.as_seq h0 inp) rtype (U32.v rlen)
+          out app res EmptyInnerPlaintext
+      end
+      else begin
+        let t = B.index ty 0ul in
+        S.lemma_index_slice (B.as_seq opened inner) 0 (U32.v rlen - 16) (U32.v r);
+        assert (inner_type (S.slice (B.as_seq opened inner) 0 (U32.v rlen - 16)) (U32.v r) t);
+        if t = 23uy then begin
+          if U32.gt r appcap then begin
+            FStar.Classical.exists_intro
+              (fun n -> n > B.length app /\
+                inner_type (S.slice (B.as_seq opened inner) 0 (U32.v rlen - 16)) n 23uy) (U32.v r);
+            fatal st 22uy out res consumed;
+            let after = get () in
+            certify_fatal_application_result h0 opened after st (B.as_seq h0 inp) rtype (U32.v rlen)
+              out app res ApplicationBufferTooSmall
+          end
+          else begin
+            let ib = B.sub inner 0ul r in
+            B.blit ib 0ul app 0ul r;
+            let copied = get () in
+            S.lemma_eq_intro (S.slice (B.as_seq copied app) 0 (U32.v r))
+              (S.slice (S.slice (B.as_seq opened inner) 0 (U32.v rlen - 16)) 0 (U32.v r));
+            S.lemma_eq_intro (S.slice (B.as_seq copied app) (U32.v r) (B.length app))
+              (S.slice (B.as_seq h0 app) (U32.v r) (B.length app));
+            set_res res consumed 0ul r 0ul
+          end
+        end
+        else if t = 21uy then set_res res consumed 0ul 0ul 2ul
+        else begin
+          let unexpected_inner () : Lemma
+            (application_rejection_cause h0 st (B.as_seq h0 inp) rtype (U32.v rlen) (B.length app)
+              UnexpectedInnerContentType) =
+            let plain = S.slice (B.as_seq opened inner) 0 (U32.v rlen - 16) in
+            let kind_at (n:nat) (kind:U8.t) = kind <> 21uy /\ kind <> 23uy /\ inner_type plain n kind in
+            FStar.Classical.exists_intro (kind_at (U32.v r)) t;
+            FStar.Classical.exists_intro (fun n -> exists (kind:U8.t). kind_at n kind) (U32.v r) in
+          unexpected_inner ();
+          fatal st 10uy out res consumed;
+          let after = get () in
+          certify_fatal_application_result h0 opened after st (B.as_seq h0 inp) rtype (U32.v rlen)
+            out app res UnexpectedInnerContentType
+        end
+      end in
+    receive ();
+    let sent = get () in
+    pop_frame ();
+    let after = get () in
+    assert (B.as_seq after st == B.as_seq sent st /\ B.as_seq after out == B.as_seq sent out /\
+      B.as_seq after res == B.as_seq sent res /\ B.as_seq after app == B.as_seq sent app)
   end
 #pop-options
 
-noextract let application_input_result (h0 h1:HS.mem) (st:stb) (inp out app:ibuf) (res:resb) : prop =
+noextract let application_input_result (h0 h1:HS.mem) (st:stb)
+    (inp:ibuf) (out:ibuf{B.length out >= 24}) (app:ibuf) (res:resb) : prop =
   let wire = B.as_seq h0 inp in
   let result = B.as_seq h1 res in
   let n = S.length wire in
@@ -567,7 +796,8 @@ noextract let application_input_result (h0 h1:HS.mem) (st:stb) (inp out app:ibuf
     let rlen = read_be16 wire 3 in
     if rlen > 16640 then
       U32.v (S.index result 0) == n /\ S.index result 2 == 0ul /\ S.index result 3 == 1ul /\
-      phase_at h1 st == phase_at h0 st /\ B.as_seq h1 app == B.as_seq h0 app
+      alert_output h0 st 2uy 22uy (B.as_seq h1 out) (U32.v (S.index result 1)) h1 /\
+      B.as_seq h1 app == B.as_seq h0 app
     else if n < 5 + rlen then
       S.index result 0 == 0ul /\ S.index result 1 == 0ul /\
       S.index result 2 == 0ul /\ S.index result 3 == 0ul /\
@@ -579,6 +809,43 @@ noextract let incomplete_record (wire:Spec.bytes) : prop =
   S.length wire < 5 \/
   (S.length wire >= 5 /\ (let rlen = read_be16 wire 3 in
     rlen <= 16640 /\ S.length wire < 5 + rlen))
+
+(* The driver can distinguish every returning handshake input by the result
+   words, with the new native phase disambiguating an accepted CCS and Finished. *)
+noextract let handshake_input_result (before after:HS.mem) (st:stb) (wire:Spec.bytes) (res:resb) : prop =
+  let phase = phase_at before st in
+  let consumed = U32.v (B.get after res 0) in
+  let emitted = U32.v (B.get after res 1) in
+  let status = B.get after res 3 in
+  (phase == 0uy \/ phase == 1uy) ==>
+  B.get after res 2 == 0ul /\
+  (if consumed = 0 then
+     incomplete_record wire /\ emitted == 0 /\ status == 0ul /\ phase_at after st == phase
+   else if status = 0ul then
+     (if phase = 0uy then
+        9 <= consumed /\ consumed <= 4105 /\ 0 < emitted /\ phase_at after st == 1uy
+      else
+        emitted == 0 /\
+        ((compatibility_ccs_record wire /\ consumed == 6 /\ phase_at after st == 1uy) \/
+         (58 <= consumed /\ consumed <= 16645 /\ phase_at after st == 2uy)))
+   else phase_at after st == phase)
+
+noextract let input_authentication_failed (h:HS.mem) (st:stb) (wire:Spec.bytes) : prop =
+  (phase_at h st == 1uy \/ phase_at h st == 2uy) /\ S.length wire >= 5 /\
+  (let rlen = read_be16 wire 3 in
+   rlen <= 16640 /\ 5 + rlen <= S.length wire /\
+   record_authentication_failed h st wire (S.index wire 0) rlen)
+
+private let authentication_failure_is_fatal_in_application (h0 h1:HS.mem) (st:stb)
+    (inp:Spec.bytes) (rtype:U8.t) (rlen:nat{rlen <= 16640 /\ 5 + rlen <= S.length inp})
+    (out:ibuf{B.length out >= 24}) (app:ibuf) (res:resb)
+  : Lemma
+      (requires record_authentication_failed h0 st inp rtype rlen /\
+        result_bounds (B.as_seq h1 res) (5 + rlen) (B.length app) /\
+        application_record_result h0 h1 st inp rtype rlen out app res)
+      (ensures U32.v (B.get h1 res 0) == 5 + rlen /\
+        B.get h1 res 2 == 0ul /\ B.get h1 res 3 == 1ul) =
+  ()
 
 noextract let input_buffers (h:HS.mem) (st:stb) (tr:trb) (chain pkey rnd inp out app:ibuf) (res:resb) : prop =
   B.live h st /\ B.live h tr /\ B.live h chain /\ B.live h pkey /\
@@ -604,11 +871,20 @@ val input :
      (ensures fun h0 _ h1 -> B.modifies (B.loc_union (B.loc_union (B.loc_buffer st) (B.loc_buffer tr))
                                (B.loc_union (B.loc_union (B.loc_buffer app) (B.loc_buffer out)) (B.loc_buffer res))) h0 h1 /\
         result_bounds (B.as_seq h1 res) (U32.v inlen) (U32.v appcap) /\
+        handshake_input_result h0 h1 st (B.as_seq h0 inp) res /\
+        ((phase_at h0 st == 1uy \/ phase_at h0 st == 2uy) ==> B.get h1 st (U32.v o_suite) == B.get h0 st (U32.v o_suite)) /\
+        (input_authentication_failed h0 st (B.as_seq h0 inp) ==>
+          U32.v (B.get h1 res 0) == 5 + read_be16 (B.as_seq h0 inp) 3 /\
+          B.get h1 res 2 == 0ul /\ B.get h1 res 3 == 1ul) /\
         (incomplete_record (B.as_seq h0 inp) ==>
            B.as_seq h1 st == B.as_seq h0 st /\ B.as_seq h1 tr == B.as_seq h0 tr /\
            B.as_seq h1 app == B.as_seq h0 app /\ B.as_seq h1 out == B.as_seq h0 out /\
            S.index (B.as_seq h1 res) 0 == 0ul /\ S.index (B.as_seq h1 res) 1 == 0ul /\
            S.index (B.as_seq h1 res) 2 == 0ul /\ S.index (B.as_seq h1 res) 3 == 0ul) /\
+        ((phase_at h0 st == 1uy /\ compatibility_ccs_record (B.as_seq h0 inp)) ==>
+           B.as_seq h1 st == B.as_seq h0 st /\ B.as_seq h1 tr == B.as_seq h0 tr /\
+           B.as_seq h1 app == B.as_seq h0 app /\ B.as_seq h1 out == B.as_seq h0 out /\
+           compatibility_ccs_result h1 res) /\
         (phase_at h0 st == 0uy /\ S.index (B.as_seq h1 res) 3 == 0ul /\
          U32.v (S.index (B.as_seq h1 res) 0) > 0 ==>
            U32.v inlen >= 9 /\ S.index (B.as_seq h0 inp) 0 == 22uy /\
@@ -627,7 +903,14 @@ val input :
         (phase_at h0 st <> 2uy ==>
            S.index (B.as_seq h1 res) 2 == 0ul) /\
         (phase_at h0 st == 2uy ==>
-           B.as_seq h1 inp == B.as_seq h0 inp /\ application_input_result h0 h1 st inp out app res) /\
+           B.as_seq h1 inp == B.as_seq h0 inp /\ B.as_seq h1 tr == B.as_seq h0 tr /\
+           application_input_result h0 h1 st inp out app res) /\
+        ((phase_at h0 st == 2uy /\ U32.v inlen >= 5 /\
+          (let wire = B.as_seq h0 inp in
+           let rlen = read_be16 wire 3 in
+           rlen <= 16640 /\ 5 + rlen <= U32.v inlen /\
+           application_record_ready h0 st wire (S.index wire 0) rlen (B.length app))) ==>
+          S.index (B.as_seq h1 res) 3 == 0ul) /\
         ((phase_at h0 st == 1uy /\ U32.v inlen >= 5 /\ S.index (B.as_seq h0 inp) 0 == 23uy /\
           (let rlen = read_be16 (B.as_seq h0 inp) 3 in
            rlen <= 16640 /\ 5 + rlen <= U32.v inlen /\
@@ -642,6 +925,7 @@ val input :
             client_finished_result (B.as_seq h0 st) (B.as_seq h1 st) (B.as_seq h1 res) (5 + rlen))))
 #push-options "--split_queries always"
 let input st tr chain clen pkey rnd inp inlen out app appcap res =
+  let before = get () in
   if U32.lt inlen 5ul then set_res res 0ul 0ul 0ul 0ul
   else begin
     let rtype = B.index inp 0ul in
@@ -651,19 +935,39 @@ let input st tr chain clen pkey rnd inp inlen out app appcap res =
     else begin
       let ph = B.index st o_phase in
       if ph = 0uy then phase0 st tr chain clen pkey rnd inp rtype rlen out res
-      else if ph = 1uy then phase1 st inp rtype rlen out res
-      else if ph = 2uy then phase2 st inp rtype rlen out app appcap res
+      else if ph = 1uy then begin
+        phase1 st inp rtype rlen out res;
+        let after = get () in
+        let writes = B.loc_union (B.loc_buffer st) (B.loc_union (B.loc_buffer out) (B.loc_buffer res)) in
+        B.modifies_buffer_elim tr writes before after;
+        B.modifies_buffer_elim app writes before after
+      end
+      else if ph = 2uy then begin
+        phase2 st inp rtype rlen out app appcap res;
+        let after = get () in
+        let fatal_on_authentication_failure () : Lemma
+          (requires record_authentication_failed before st (B.as_seq before inp) rtype (U32.v rlen))
+          (ensures U32.v (B.get after res 0) == 5 + U32.v rlen /\
+            B.get after res 2 == 0ul /\ B.get after res 3 == 1ul) =
+          authentication_failure_is_fatal_in_application before after st (B.as_seq before inp)
+            rtype (U32.v rlen) out app res in
+        FStar.Classical.move_requires fatal_on_authentication_failure ()
+      end
       else set_res res (U32.add 5ul rlen) 0ul 0ul 1ul
     end
   end
 #pop-options
 
-(* protect application data (plen <= 16384). Returns record length, or 0 if the sequence space is exhausted *)
+(* Protect application data (plen <= 16384). Returns zero if the write
+   budget is exhausted or the selected encryption backend is unavailable. *)
 val seal_app : st:stb -> plain:ibuf -> plen:U32.t{U32.v plen = B.length plain /\ U32.v plen <= 16384}
   -> out:ibuf{B.length out >= U32.v plen + 22}
   -> Stack U32.t
      (requires fun h -> B.live h st /\ B.live h plain /\ B.live h out /\ B.disjoint st plain /\ B.disjoint st out /\ B.disjoint plain out)
      (ensures fun h0 r h1 -> B.modifies (B.loc_union (B.loc_buffer out) (B.loc_buffer st)) h0 h1 /\
+        (r <> 0ul <==> write_record_ready (B.as_seq h0 st)) /\
+        (~ (write_sequence_in_range (B.get h0 st (U32.v o_suite))
+            (state_slice h0 st (U32.v o_sseq) 8)) ==> B.as_seq h1 out == B.as_seq h0 out) /\
         phase_at h1 st == phase_at h0 st /\
         state_preserved_except (B.as_seq h0 st) (B.as_seq h1 st) 232 240 /\
         (if r = 0ul then B.as_seq h1 st == B.as_seq h0 st
@@ -681,6 +985,7 @@ let close_notify st out = send_alert st 1uy 0uy out
 
 val init : st:stb -> aes_ok:U8.t -> Stack unit (requires fun h -> B.live h st)
   (ensures fun h0 _ h1 -> B.modifies (B.loc_buffer st) h0 h1 /\
+     B.as_seq h1 st == initial_state aes_ok /\
      phase_at h1 st == 0uy /\
      S.index (B.as_seq h1 st) (U32.v o_aesok) == (if aes_ok = 1uy then 1uy else 0uy))
 let init st aes_ok =

@@ -42,6 +42,9 @@ let stored_trlen (s:S.seq U8.t{S.length s = 512}) : GTot nat =
 
 type state_bytes = s:Spec.bytes{S.length s = 512}
 
+noextract let initial_state (aes_ok:U8.t) : Tot state_bytes =
+  S.upd (S.create 512 0uy) (U32.v o_aesok) (if aes_ok = 1uy then 1uy else 0uy)
+
 noextract let state_preserved_except (before after:state_bytes)
     (lo hi:nat) : prop =
   forall (i:nat). i < 512 /\ (i < lo \/ hi <= i) ==> S.index before i == S.index after i
@@ -147,16 +150,20 @@ unfold let phase_at (h:HS.mem) (st:stb) : GTot U8.t =
 let state_slice (h:HS.mem) (st:stb) (pos:nat) (len:nat{pos + len <= 512})
   : GTot (r:Spec.bytes{S.length r = len}) = S.slice (B.as_seq h st) pos (pos + len)
 
+noextract let outgoing_state_record (state:state_bytes) (ctype:U8.t)
+    (plain:Spec.bytes{S.length plain <= 16384}) : GTot Spec.bytes =
+  Spec.sealed_record (S.index state (U32.v o_suite))
+    (S.slice state 188 220) (S.slice state 220 232) (S.slice state 232 240) ctype plain
+
 noextract let outgoing_record (h:HS.mem) (st:stb) (ctype:U8.t)
     (plain:Spec.bytes{S.length plain <= 16384}) : GTot Spec.bytes =
-  Spec.sealed_record (S.index (B.as_seq h st) (U32.v o_suite))
-    (state_slice h st (U32.v o_skey) 32) (state_slice h st (U32.v o_siv) 12)
-    (state_slice h st (U32.v o_sseq) 8) ctype plain
+  outgoing_state_record (B.as_seq h st) ctype plain
 
 (* Protect and emit one record with the server's write keys. A zero result
    indicates sequence exhaustion or an encryption error. *)
 noextract let write_record_ready (state:state_bytes) : prop =
-  S.index state (U32.v o_sseq) == 0uy /\ S.index state (U32.v o_sseq + 1) == 0uy /\
+  write_sequence_in_range (S.index state (U32.v o_suite))
+    (S.slice state (U32.v o_sseq) (U32.v o_sseq + 8)) /\
   record_backend_available (S.index state (U32.v o_suite))
 
 val send_rec : st:stb -> ctype:U8.t -> plain:ibuf -> plen:U32.t{U32.v plen = B.length plain /\ U32.v plen <= 16384}
@@ -166,6 +173,8 @@ val send_rec : st:stb -> ctype:U8.t -> plain:ibuf -> plen:U32.t{U32.v plen = B.l
         B.disjoint st plain /\ B.disjoint st out /\ B.disjoint plain out)
      (ensures fun h0 r h1 -> B.modifies (B.loc_union (B.loc_buffer out) (B.loc_buffer st)) h0 h1 /\
         (r <> 0ul <==> write_record_ready (B.as_seq h0 st)) /\
+        (~ (write_sequence_in_range (B.get h0 st (U32.v o_suite))
+            (state_slice h0 st (U32.v o_sseq) 8)) ==> B.as_seq h1 out == B.as_seq h0 out) /\
         phase_at h1 st == phase_at h0 st /\
         state_preserved_except (B.as_seq h0 st) (B.as_seq h1 st) 232 240 /\
         (if r = 0ul then B.as_seq h1 st == B.as_seq h0 st
@@ -182,14 +191,12 @@ let send_rec st ctype plain plen out =
   B.blit st o_skey key 0ul 32ul;
   B.blit st o_siv iv 0ul 12ul;
   B.blit st o_sseq seq 0ul 8ul;
-  let ok = seq_ok seq in
-  S.lemma_index_slice (B.as_seq h0 st) (U32.v o_sseq) (U32.v o_sseq + 8) 0;
-  S.lemma_index_slice (B.as_seq h0 st) (U32.v o_sseq) (U32.v o_sseq + 8) 1;
+  let suite = B.index st o_suite in
+  let ok = write_seq_ok suite seq in
   assert (write_record_ready (B.as_seq h0 st) <==>
     ok /\ record_backend_available (B.get h0 st (U32.v o_suite)));
   let r =
     if ok then begin
-      let suite = B.index st o_suite in
       assert (suite == B.get h0 st (U32.v o_suite));
       let n = seal key iv seq ctype plain plen out suite in
       if n <> 0ul then begin
@@ -202,7 +209,11 @@ let send_rec st ctype plain plen out =
         S.lemma_index_slice (B.as_seq after st) 0 (U32.v o_sseq) (U32.v o_phase)
       end;
       n
-    end else 0ul in
+    end else begin
+      let before_pop = get () in
+      assert (B.as_seq before_pop out == B.as_seq h0 out);
+      0ul
+    end in
   pop_frame ();
   r
 #pop-options
@@ -213,19 +224,23 @@ noextract let plaintext_alert_record (level desc:U8.t) : Spec.bytes =
   let header = S.append version (Spec.u16_be 2) in
   S.append (S.append header (S.create 1 level)) (S.create 1 desc)
 
-noextract let alert_output (h0:HS.mem) (st:stb) (level desc:U8.t)
-    (out:Spec.bytes{S.length out >= 24}) (n:nat) (h1:HS.mem) : prop =
-  phase_at h1 st == phase_at h0 st /\
-  (if phase_at h0 st = 0uy then
-     n == 7 /\ B.as_seq h1 st == B.as_seq h0 st /\
+noextract let alert_state_output (before after:state_bytes) (level desc:U8.t)
+    (out:Spec.bytes{S.length out >= 24}) (n:nat) : prop =
+  S.index after 0 == S.index before 0 /\
+  (if S.index before 0 = 0uy then
+     n == 7 /\ after == before /\
      S.slice out 0 7 == plaintext_alert_record level desc
    else
-     state_preserved_except (B.as_seq h0 st) (B.as_seq h1 st) 232 240 /\
-     (if n = 0 then B.as_seq h1 st == B.as_seq h0 st
+     (n <> 0 <==> write_record_ready before) /\
+     state_preserved_except before after 232 240 /\
+     (if n = 0 then after == before
       else n == 24 /\
-        incremented_prefix (state_slice h0 st (U32.v o_sseq) 8)
-          (state_slice h1 st (U32.v o_sseq) 8) 8 /\
-        S.slice out 0 24 == outgoing_record h0 st 21uy (S.seq_of_list [level; desc])))
+        incremented_prefix (S.slice before 232 240) (S.slice after 232 240) 8 /\
+        S.slice out 0 24 == outgoing_state_record before 21uy (S.seq_of_list [level; desc])))
+
+noextract let alert_output (h0:HS.mem) (st:stb) (level desc:U8.t)
+    (out:Spec.bytes{S.length out >= 24}) (n:nat) (h1:HS.mem) : prop =
+  alert_state_output (B.as_seq h0 st) (B.as_seq h1 st) level desc out n
 
 (* alert: plaintext before any keys exist, protected afterwards. Returns bytes written to out (>= 24 capacity). *)
 val send_alert : st:stb -> level:U8.t -> desc:U8.t -> out:ibuf{B.length out >= 24}

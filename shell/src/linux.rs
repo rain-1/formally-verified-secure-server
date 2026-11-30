@@ -7,9 +7,26 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const READ: u32 = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
-pub const WRITE: u32 = libc::EPOLLOUT as u32;
-pub const HANGUP: u32 = (libc::EPOLLERR | libc::EPOLLHUP) as u32;
+use crate::connection_events::{Interest, SocketReady};
+
+const READ: u32 = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
+const WRITE: u32 = libc::EPOLLOUT as u32;
+const HANGUP: u32 = (libc::EPOLLERR | libc::EPOLLHUP) as u32;
+
+pub fn socket_events(interest: Interest) -> u32 {
+    match interest {
+        Interest::Read => READ,
+        Interest::Write => WRITE,
+    }
+}
+
+pub fn socket_ready(events: u32) -> SocketReady {
+    SocketReady {
+        readable: events & READ != 0,
+        writable: events & WRITE != 0,
+        hung_up: events & HANGUP != 0,
+    }
+}
 
 pub fn syscall_ok(result: libc::c_long) -> io::Result<()> {
     if result < 0 {
@@ -105,9 +122,9 @@ pub fn accept(listener: &OwnedFd) -> io::Result<Option<File>> {
     }
 }
 
-pub fn half_close(socket: &File) {
+pub fn half_close(socket: &File) -> io::Result<()> {
     // The caller keeps ownership of the live socket and will drain any queued reads.
-    unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_WR) };
+    syscall_ok(unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_WR) }.into())
 }
 
 pub struct Poller(OwnedFd);

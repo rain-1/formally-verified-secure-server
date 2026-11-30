@@ -1,26 +1,26 @@
+mod connection;
+mod connection_events;
 mod core;
 mod credential;
 mod linux;
 mod sandbox;
 mod site;
+mod socket_io;
+mod tls_input;
 
 use std::env;
 use std::fs::File;
-use std::io::{self, IoSlice, Read, Write};
+use std::io::{self, Read};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use std::{collections::HashMap, os::fd::OwnedFd};
 
-use crate::core::{
-    Credentials, Disposition, Reply, Secret, TlsState, HEADER_CAP, MAX_CHAIN, MAX_PLAINTEXT,
-    RECORD_INPUT_CAP, RECORD_OUTPUT_CAP, REQUEST_CAP,
-};
+use crate::connection::{Connection, ConnectionSocket};
+use crate::connection_events::{admit_socket, dispatch_live_socket, sweep_due, MAX_CONNECTIONS};
+use crate::core::{Credentials, Secret, MAX_CHAIN, MAX_PLAINTEXT};
 use site::Site;
 
-const MAX_CONNECTIONS: usize = 4096;
-const IDLE: Duration = Duration::from_secs(15);
-const LINGER: Duration = Duration::from_secs(2);
 const LISTENER: u64 = 0;
 
 struct Settings {
@@ -120,240 +120,18 @@ fn load_credentials((chain, key): (PathBuf, PathBuf)) -> io::Result<Credentials>
     Credentials::new(bytes, secret)
 }
 
-struct TlsIo {
-    state: TlsState,
-    rx: Box<[u8; RECORD_INPUT_CAP]>,
-    rx_len: usize,
-    tx: Box<[u8; RECORD_OUTPUT_CAP]>,
-    tx_len: usize,
-    tx_sent: usize,
-    close_after_tx: bool,
-}
-
-impl TlsIo {
-    fn new(credentials: &Credentials) -> Self {
-        Self {
-            state: TlsState::new(credentials),
-            rx: Box::new([0; RECORD_INPUT_CAP]),
-            rx_len: 0,
-            tx: Box::new([0; RECORD_OUTPUT_CAP]),
-            tx_len: 0,
-            tx_sent: 0,
-            close_after_tx: false,
-        }
-    }
-
-    fn queue_close(&mut self) -> io::Result<()> {
-        self.tx_len = self.state.close(&mut self.tx)?;
-        self.close_after_tx = true;
-        Ok(())
+impl ConnectionSocket for File {
+    fn half_close(&self) -> io::Result<()> {
+        linux::half_close(self)
     }
 }
 
-struct Connection {
-    socket: File,
-    last: Instant,
-    request: [u8; REQUEST_CAP],
-    request_len: usize,
-    header: [u8; HEADER_CAP],
-    reply: Option<Reply>,
-    sent: usize,
-    lingering: bool,
-    tls: Option<TlsIo>,
-    interest: u32,
-}
-
-fn nonblocking(result: io::Result<usize>, empty: io::ErrorKind) -> io::Result<Option<usize>> {
-    match result {
-        Ok(0) => Err(empty.into()),
-        Ok(n) => Ok(Some(n)),
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-impl Connection {
-    fn new(socket: File, credentials: Option<&Credentials>) -> Self {
-        Self {
-            socket,
-            last: Instant::now(),
-            request: [0; REQUEST_CAP],
-            request_len: 0,
-            header: [0; HEADER_CAP],
-            reply: None,
-            sent: 0,
-            lingering: false,
-            tls: credentials.map(TlsIo::new),
-            interest: linux::READ,
-        }
-    }
-
-    fn read(&mut self) -> io::Result<()> {
-        if self.lingering {
-            nonblocking(
-                self.socket.read(&mut [0; 1024]),
-                io::ErrorKind::UnexpectedEof,
-            )?;
-            return Ok(());
-        }
-        let (buf, len): (&mut [u8], &mut usize) = match &mut self.tls {
-            Some(tls) => (&mut tls.rx[..], &mut tls.rx_len),
-            None => (&mut self.request[..], &mut self.request_len),
-        };
-        if *len == buf.len() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        if let Some(n) = nonblocking(
-            self.socket.read(&mut buf[*len..]),
-            io::ErrorKind::UnexpectedEof,
-        )? {
-            *len += n;
-            self.last = Instant::now();
-        }
-        Ok(())
-    }
-
-    fn linger(&mut self) -> u32 {
-        linux::half_close(&self.socket);
-        self.lingering = true;
-        self.last = Instant::now();
-        linux::READ
-    }
-
-    fn drive(
-        &mut self,
-        readable: bool,
-        site: &Site,
-        credentials: Option<&Credentials>,
-        scratch: &mut [u8; MAX_PLAINTEXT],
-    ) -> io::Result<u32> {
-        if readable {
-            self.read()?;
-        }
-        if self.lingering {
-            return Ok(linux::READ);
-        }
-
-        let mut parse_pending = self.request_len != 0;
-        loop {
-            if let Some(tls) = &mut self.tls {
-                while tls.tx_sent < tls.tx_len {
-                    let pending = &tls.tx[tls.tx_sent..tls.tx_len];
-                    let Some(n) =
-                        nonblocking(self.socket.write(pending), io::ErrorKind::WriteZero)?
-                    else {
-                        return Ok(linux::WRITE);
-                    };
-                    tls.tx_sent += n;
-                    self.last = Instant::now();
-                }
-                tls.tx_sent = 0;
-                tls.tx_len = 0;
-                if tls.close_after_tx {
-                    return Ok(self.linger());
-                }
-            }
-
-            if let Some(reply) = &self.reply {
-                let head = &self.header[self.sent.min(reply.header_len)..reply.header_len];
-                let body = &site.as_parts().1[reply.body.clone()];
-                let body = &body[self.sent.saturating_sub(reply.header_len)..];
-                if head.is_empty() && body.is_empty() {
-                    let reply = self.reply.take().expect("a reply was just matched");
-                    self.sent = 0;
-                    if reply.close {
-                        if let Some(tls) = &mut self.tls {
-                            tls.queue_close()?;
-                            continue;
-                        }
-                        return Ok(self.linger());
-                    }
-                    self.request
-                        .copy_within(reply.consumed..self.request_len, 0);
-                    self.request_len -= reply.consumed;
-                    parse_pending = self.request_len != 0;
-                    continue;
-                }
-                if let Some(tls) = &mut self.tls {
-                    let take = (MAX_PLAINTEXT - head.len()).min(body.len());
-                    let len = head.len() + take;
-                    scratch[..head.len()].copy_from_slice(head);
-                    scratch[head.len()..len].copy_from_slice(&body[..take]);
-                    tls.tx_len = tls.state.seal(&scratch[..len], &mut tls.tx)?;
-                    self.sent += len;
-                } else {
-                    let parts = [IoSlice::new(head), IoSlice::new(body)];
-                    let Some(n) =
-                        nonblocking(self.socket.write_vectored(&parts), io::ErrorKind::WriteZero)?
-                    else {
-                        return Ok(linux::WRITE);
-                    };
-                    self.sent += n;
-                    self.last = Instant::now();
-                }
-                continue;
-            }
-
-            if parse_pending {
-                parse_pending = false;
-                self.reply =
-                    core::request(&self.request[..self.request_len], site, &mut self.header)?;
-                if self.reply.is_some() {
-                    continue;
-                }
-                if self.request_len == REQUEST_CAP {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-            }
-
-            let (Some(tls), Some(credentials)) = (&mut self.tls, credentials) else {
-                return Ok(linux::READ);
-            };
-            if tls.rx_len == 0 {
-                return Ok(linux::READ);
-            }
-            let record = tls.state.input(
-                credentials,
-                &tls.rx[..tls.rx_len],
-                &mut tls.tx,
-                &mut self.request[self.request_len..],
-            )?;
-            if record.consumed == 0 {
-                return Ok(linux::READ);
-            }
-            tls.rx.copy_within(record.consumed..tls.rx_len, 0);
-            tls.rx_len -= record.consumed;
-            self.request_len += record.app;
-            parse_pending = record.app != 0;
-            tls.tx_len = record.output;
-            match record.disposition {
-                Disposition::Continue => (),
-                Disposition::Fatal => tls.close_after_tx = true,
-                Disposition::PeerClosed if record.output == 0 => tls.queue_close()?,
-                Disposition::PeerClosed => tls.close_after_tx = true,
-            }
-        }
-    }
-
-    fn live_at(&self, now: Instant) -> bool {
-        let timeout = if self.lingering { LINGER } else { IDLE };
-        now.duration_since(self.last) <= timeout
-    }
-}
-
-fn accept_ready(
+fn accept_ready<'cred>(
     listener: &OwnedFd,
     poller: &linux::Poller,
-    conns: &mut HashMap<u64, Box<Connection>>,
+    conns: &mut HashMap<u64, Box<Connection<'cred, File>>>,
     next: &mut u64,
-    credentials: Option<&Credentials>,
+    credentials: Option<&'cred Credentials>,
 ) -> io::Result<()> {
     for _ in 0..128 {
         let socket = match linux::accept(listener) {
@@ -370,15 +148,15 @@ fn accept_ready(
             }
             Err(err) => return Err(err),
         };
-        if conns.len() == MAX_CONNECTIONS {
-            continue;
+        if let Some((id, connection)) = admit_socket(
+            socket,
+            conns.len(),
+            next,
+            |socket, id, interest| poller.add(socket, id, linux::socket_events(interest)),
+            |socket| Box::new(Connection::new(socket, credentials)),
+        )? {
+            conns.insert(id, connection);
         }
-        let id = *next;
-        *next = next
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("connection IDs exhausted"))?;
-        poller.add(&socket, id, linux::READ)?;
-        conns.insert(id, Box::new(Connection::new(socket, credentials)));
     }
     Ok(())
 }
@@ -426,36 +204,17 @@ fn run(settings: Settings) -> io::Result<()> {
                 )?;
                 continue;
             }
-            let Some(conn) = conns.get_mut(&id) else {
-                continue;
-            };
-            let active = event.events;
-            if active & linux::HANGUP != 0 {
-                conns.remove(&id);
-                continue;
-            }
-            let result = conn.drive(
-                active & linux::READ != 0,
-                &site,
-                credentials.as_ref(),
-                &mut scratch.0,
-            );
-            match result {
-                Ok(interest) if interest != conn.interest => {
-                    if poller.modify(&conn.socket, id, interest).is_ok() {
-                        conn.interest = interest;
-                    } else {
-                        conns.remove(&id);
-                    }
-                }
-                Ok(_) => (),
-                Err(_) => {
-                    conns.remove(&id);
-                }
-            }
+            let _ = dispatch_live_socket(&mut conns, id, |conn| {
+                conn.dispatch(
+                    linux::socket_ready(event.events),
+                    &site,
+                    &mut scratch.0,
+                    |socket, interest| poller.modify(socket, id, linux::socket_events(interest)),
+                )
+            });
         }
         let now = Instant::now();
-        if now.duration_since(swept) >= Duration::from_secs(1) {
+        if sweep_due(now.duration_since(swept)) {
             swept = now;
             conns.retain(|_, conn| conn.live_at(now));
         }

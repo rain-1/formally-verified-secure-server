@@ -1,5 +1,8 @@
 # Targets:
 #   make verify   verify all F* sources
+#   make verify-shell-tls   verify Rust TLS ingress, queued writes, and startup credentials with Kani
+#   make verify-aes-backend   verify the vendored AES-GCM dispatch with CBMC
+#   make verify-aes-backend-deployment   check the linked AES-GCM initialization boundary
 #   make c        extract verified code to C (_build/c)
 #   make server   build the server binary
 #   make timing   measure compiled TLS crypto paths
@@ -7,13 +10,16 @@
 E := $(CURDIR)/.toolchain/everparse/everparse
 FSTAR := $(E)/bin/fstar.exe
 KRML := $(E)/bin/krml
+KANI ?= kani
+GOTO_CC ?= goto-cc
+CBMC ?= cbmc
 CACHE := _build/cache
 FSTFLAGS := --include $(E)/lib/krml --include src --include third_party/hacl-fstar/specs --include third_party/hacl-fstar/lib --include third_party/hacl-fstar/vale --cache_checked_modules --cache_dir $(CACHE)
 # Verify the Vale specification sources and interfaces in dependency order.
 VALE_SOURCES := $(addprefix third_party/hacl-fstar/vale/,Vale.Def.Opaque_s.fsti Vale.Def.Opaque_s.fst \
   Vale.Def.Prop_s.fst Vale.Lib.Seqs_s.fst Vale.Def.Words_s.fsti Vale.Def.Words_s.fst \
   Vale.Def.Words.Two_s.fsti Vale.Def.Words.Two_s.fst Vale.Def.Words.Four_s.fsti Vale.Def.Words.Four_s.fst \
-  Vale.Def.Words.Seq_s.fsti Vale.Def.Words.Seq_s.fst Vale.Def.Types_s.fst Vale.Math.Poly2.Defs_s.fst \
+  Vale.Def.Words.Seq_s.fsti Vale.Def.Words.Seq_s.fst Vale.Def.Types_s.fst Vale.Def.TypesNative_s.fst Vale.Math.Poly2.Defs_s.fst \
   Vale.Math.Poly2_s.fsti Vale.Math.Poly2_s.fst Vale.Math.Poly2.Bits_s.fsti Vale.Math.Poly2.Bits_s.fst \
   Vale.AES.GF128_s.fsti Vale.AES.GF128_s.fst Vale.AES.AES_common_s.fst Vale.AES.AES_s.fst \
   Vale.AES.GCTR_s.fst Vale.AES.GHash_s.fst Vale.AES.GCM_s.fst)
@@ -22,9 +28,25 @@ MODS := Tls.Spec Http.Spec Http.Core Http.Parse Http.Server \
         Hacl.Hash.SHA2 Hacl.HMAC Hacl.HKDF Hacl.Curve25519_51 Hacl.AEAD_Chacha20Poly1305 Hacl.P256 EverCrypt.AEAD \
         Tls.Util Tls.Credentials Tls.Crypto Tls.ChValid Tls.Hello Tls.State Tls.Kdf Tls.Flight Tls.Server Tls.Conn
 FST_SOURCES := $(addprefix src/,$(addsuffix .fst,$(MODS)))
-FST_PROOFS := src/Tls.Trace.fst
+FST_AES_MODEL := src/Tls.ByteXor.fst src/Tls.AesCounter.fst src/Tls.AesGcm.fsti src/Tls.AesGcm.fst
+FST_PROOFS := src/Tls.Sequence.fst src/Tls.ReceiveHistory.fst src/Tls.SocketIngress.fst src/Tls.SocketEgress.fst \
+  src/Tls.ResponseChunk.fst src/Tls.ReplyRetirement.fst src/Tls.ConnectionLifetime.fst \
+  src/Tls.DriverProgress.fst src/Tls.HandshakeDriver.fst src/Tls.DriverBytes.fst \
+  src/Tls.HandshakeBytes.fst src/Tls.ApplicationDriver.fst \
+  src/Tls.ApplicationBytes.fst src/Tls.Reactor.fst src/Tls.ReactorSnapshot.fst src/Tls.ReactorPoll.fst \
+  src/Tls.RecordPrefix.fst src/Tls.Primality.fst \
+  src/Tls.X25519Scalar.fst src/Tls.X25519Arithmetic.fst src/Tls.X25519Curve.fst \
+  src/Tls.X25519Ladder.fst src/Tls.X25519.fst src/Tls.X25519Prime.fst src/Tls.X25519Group.fst \
+  src/Tls.ByteSequence.fst src/Tls.ChaChaRoundTrip.fst src/Tls.PeerFinished.fst \
+  src/Tls.Der.fst src/Tls.CertificateDer.fst src/Tls.X509Leaf.fst \
+  src/Tls.P256Prime.fst src/Tls.P256Group.fst src/Tls.P256PointEncoding.fst src/Tls.P256Signing.fst \
+  src/Tls.PeerCertificate.fst src/Tls.PeerCredential.fst src/Tls.Trace.fst \
+  src/Tls.HttpReply.fst src/Tls.HttpTrace.fst src/Tls.NativeReceive.fst src/Tls.NativeEpoch.fst \
+  src/Tls.TerminalEpoch.fst src/Tls.WakeEpoch.fst \
+  src/Tls.PeerHandshake.fst src/Tls.PinnedPeer.fst
 CC ?= gcc
 OBJDUMP ?= objdump
+READELF ?= readelf
 VALGRIND ?= valgrind
 LOCAL_RUST := $(CURDIR)/.toolchain/rust
 ifneq ($(wildcard $(LOCAL_RUST)/cargo/bin/cargo),)
@@ -33,30 +55,60 @@ else
 CARGO ?= cargo
 endif
 OUT ?= _build/server
+STATIC_OUT ?= _build/server-static
 HARDEN := -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -ftrivial-auto-var-init=zero -D_FORTIFY_SOURCE=3 -fPIE
 OPT ?= -O2
 CFLAGS ?= -std=gnu11 $(OPT) -Wall -Wextra -Wno-parentheses $(HARDEN)
 # The trace report identifies reviewed branches by their debug source locations.
 TRACE_DEBUG := $(if $(filter ct-trace,$(MAKECMDGOALS)),-g)
 LDFLAGS ?= -Wl,-z,relro,-z,now,-z,noexecstack
+AUTO_CONFIG_SRC := csrc/hacl/EverCrypt_AutoConfig2.c
 HACL_SRC := $(addprefix csrc/hacl/,Hacl_AEAD_Chacha20Poly1305.c Hacl_Bignum256.c Hacl_Bignum.c Hacl_Chacha20.c \
   Hacl_Curve25519_51.c Hacl_Hash_Base.c Hacl_Hash_MD5.c Hacl_Hash_SHA1.c Hacl_Hash_SHA2.c Hacl_HKDF.c Hacl_HMAC.c \
   Hacl_MAC_Poly1305.c Hacl_P256.c Lib_Memzero0.c Hacl_Hash_SHA3.c Hacl_Hash_Blake2b.c Hacl_Hash_Blake2s.c \
-  EverCrypt_AEAD.c EverCrypt_AutoConfig2.c EverCrypt_Chacha20Poly1305.c EverCrypt_Poly1305.c Vale.c) \
+  EverCrypt_AEAD.c EverCrypt_Chacha20Poly1305.c EverCrypt_Poly1305.c Vale.c) $(AUTO_CONFIG_SRC) \
   csrc/hacl/aesgcm-x86_64-linux.S csrc/hacl/cpuid-x86_64-linux.S csrc/hacl/poly1305-x86_64-linux.S
 CORE_SRC := _build/c/Http_Server.c _build/c/Tls_Credentials.c _build/c/Tls_Conn.c csrc/everparse/ClientHello.c csrc/everparse/ch_check.c $(HACL_SRC)
 CORE_INCLUDE_DIRS := _build/c csrc/hacl csrc/krml csrc/everparse
 RUST_LINK := $(RUST_LIBS) $(addprefix -C link-arg=,$(LDFLAGS))
 export PATH := $(E)/bin:$(PATH)
 
-.PHONY: verify c native server server-static test-matrix fuzz timing ct-trace clean
+.PHONY: verify verify-shell-tls verify-aes-backend verify-aes-backend-deployment c native server server-static test-matrix fuzz timing ct-trace clean
 verify:
 	@mkdir -p $(CACHE)
-	@for source in $(VALE_SOURCES) src/Tls.AesGcm.fsti src/Tls.AesGcm.fst $(FST_SOURCES) $(FST_PROOFS); do \
+	@for source in $(VALE_SOURCES) $(FST_AES_MODEL) $(FST_SOURCES) $(FST_PROOFS); do \
 	  printf '%-68s' "$$source"; \
 	  if out=$$($(FSTAR) $(FSTFLAGS) "$$source" 2>&1); then echo ok; \
 	  else echo FAILED; printf '%s\n' "$$out"; exit 1; fi; \
 	done
+
+verify-shell-tls:
+	mkdir -p _build/kani/input _build/kani/output _build/kani/staging _build/kani/retirement _build/kani/events _build/kani/socket-read _build/kani/credential _build/kani/credential-abi
+	$(KANI) --target-dir _build/kani/input shell/verify/tls_input.rs
+	$(KANI) --target-dir _build/kani/output shell/verify/tls_output.rs
+	$(KANI) --target-dir _build/kani/retirement shell/verify/reply_retirement.rs
+	$(KANI) --target-dir _build/kani/events shell/verify/connection_events.rs
+	$(KANI) -Z unstable-options --target-dir _build/kani/staging shell/verify/tls_staging.rs \
+	  --cbmc-args --arrays-uf-always
+	$(KANI) -Z unstable-options --target-dir _build/kani/socket-read shell/verify/socket_read.rs \
+	  --cbmc-args --arrays-uf-always
+	$(KANI) -Z unstable-options --target-dir _build/kani/credential shell/verify/tls_credential.rs \
+	  --cbmc-args --arrays-uf-always
+	$(KANI) -Z stubbing --target-dir _build/kani/credential-abi shell/verify/tls_credential_abi.rs
+
+verify-aes-backend:
+	mkdir -p _build/aes-backend
+	$(GOTO_CC) -std=gnu11 -I csrc/hacl -I csrc/krml \
+	  test/verify_aes_backend.c csrc/hacl/EverCrypt_AEAD.c -o _build/aes-backend/dispatch.goto
+	$(CBMC) _build/aes-backend/dispatch.goto --unwind 2 --unwinding-assertions
+	$(GOTO_CC) -std=gnu11 -I csrc/hacl -I csrc/krml \
+	  test/verify_aes_initialization.c $(AUTO_CONFIG_SRC) -o _build/aes-backend/initialize.goto
+	$(CBMC) _build/aes-backend/initialize.goto --unwind 2 --unwinding-assertions
+
+verify-aes-backend-deployment: verify-aes-backend
+	$(MAKE) server server-static OUT=_build/aes-backend/server STATIC_OUT=_build/aes-backend/server-static
+	LC_ALL=C python3 tools/check_aes_backend_link.py --readelf "$(READELF)" --objdump "$(OBJDUMP)" \
+	  _build/aes-backend/server _build/aes-backend/server-static
 
 c:
 	rm -rf _build/c && mkdir -p _build/c
@@ -76,7 +128,10 @@ c:
 native: c
 	rm -rf _build/native && mkdir -p _build/native
 	cd _build/native && $(CC) $(CFLAGS) $(TRACE_DEBUG) $(addprefix -I$(CURDIR)/,$(CORE_INCLUDE_DIRS)) \
-	  -c $(addprefix $(CURDIR)/,$(CORE_SRC))
+	  -c $(abspath $(filter-out $(AUTO_CONFIG_SRC),$(CORE_SRC)))
+	@# Allow the linker to discard the unused feature disablers in the deployment.
+	cd _build/native && $(CC) $(CFLAGS) $(TRACE_DEBUG) $(addprefix -I$(CURDIR)/,$(CORE_INCLUDE_DIRS)) \
+	  -ffunction-sections -c $(abspath $(AUTO_CONFIG_SRC))
 	$(AR) rcs _build/native/libsws_core.a _build/native/*.o
 
 server: native
@@ -87,7 +142,7 @@ server: native
 server-static: native
 	$(CARGO) rustc --locked --release --manifest-path shell/Cargo.toml --target-dir _build/rust-static -- \
 	  -C target-feature=+crt-static $(RUST_LINK)
-	cp _build/rust-static/release/secure-web-server _build/server-static
+	cp _build/rust-static/release/secure-web-server $(STATIC_OUT)
 
 # differential testing: same sources, different optimization levels (+sanitizers), same test suite
 test-matrix:

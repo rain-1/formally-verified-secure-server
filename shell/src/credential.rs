@@ -26,29 +26,33 @@ fn take_der<'a>(input: &mut &'a [u8], tag: u8) -> Option<&'a [u8]> {
     Some(value)
 }
 
-pub(crate) fn leaf_p256_point(chain: &[u8]) -> Option<&[u8]> {
+fn first_certificate_entry(chain: &[u8]) -> Option<&[u8]> {
     // The first TLS CertificateEntry contains the leaf. Its u24 length
     // bounds the DER certificate independently of extensions and other entries.
     let [hi, mid, lo, entries @ ..] = chain else {
         return None;
     };
     let len = u32::from_be_bytes([0, *hi, *mid, *lo]) as usize;
-    let mut leaf = entries.get(..len)?;
+    let leaf = entries.get(..len)?;
     let [ext_hi, ext_lo, after_ext_len @ ..] = entries.get(len..)? else {
         return None;
     };
     after_ext_len.get(..usize::from(u16::from_be_bytes([*ext_hi, *ext_lo])))?;
+    Some(leaf)
+}
 
+fn certificate_tbs(mut leaf: &[u8]) -> Option<&[u8]> {
     let mut certificate = take_der(&mut leaf, SEQUENCE)?;
-    let mut tbs = take_der(&mut certificate, SEQUENCE)?;
+    let tbs = take_der(&mut certificate, SEQUENCE)?;
     take_der(&mut certificate, SEQUENCE)?; // signatureAlgorithm
     take_der(&mut certificate, BIT_STRING)?; // signatureValue
     if !leaf.is_empty() || !certificate.is_empty() {
         return None;
     }
+    Some(tbs)
+}
 
-    // RFC 5280 §4.1. Locate SubjectPublicKeyInfo by its position in
-    // TBSCertificate so bytes in an extension or another field cannot match.
+fn after_version(mut tbs: &[u8]) -> Option<&[u8]> {
     if tbs.first() == Some(&EXPLICIT_VERSION) {
         let mut version = take_der(&mut tbs, EXPLICIT_VERSION)?;
         take_der(&mut version, INTEGER)?;
@@ -56,13 +60,26 @@ pub(crate) fn leaf_p256_point(chain: &[u8]) -> Option<&[u8]> {
             return None;
         }
     }
-    take_der(&mut tbs, INTEGER)?; // serialNumber
-    take_der(&mut tbs, SEQUENCE)?; // signature
-    take_der(&mut tbs, SEQUENCE)?; // issuer
-    take_der(&mut tbs, SEQUENCE)?; // validity
-    take_der(&mut tbs, SEQUENCE)?; // subject
-    let mut spki = take_der(&mut tbs, SEQUENCE)?;
+    Some(tbs)
+}
 
+fn skip_fields<const N: usize>(mut fields: &[u8], tags: [u8; N]) -> Option<&[u8]> {
+    for tag in tags {
+        take_der(&mut fields, tag)?;
+    }
+    Some(fields)
+}
+
+fn subject_public_key_info(tbs: &[u8]) -> Option<&[u8]> {
+    // RFC 5280 §4.1. The serial number and signature algorithm precede
+    // the issuer, validity and subject. SPKI immediately follows them.
+    let fields = after_version(tbs)?;
+    let fields = skip_fields(fields, [INTEGER, SEQUENCE])?;
+    let mut fields = skip_fields(fields, [SEQUENCE, SEQUENCE, SEQUENCE])?;
+    take_der(&mut fields, SEQUENCE)
+}
+
+fn p256_spki(mut spki: &[u8]) -> Option<&[u8]> {
     // RFC 5480 §§2.1–2.2. Require the algorithm, named curve and an
     // octet-aligned ECPoint in the SPKI BIT STRING.
     let mut algorithm = take_der(&mut spki, SEQUENCE)?;
@@ -80,4 +97,11 @@ pub(crate) fn leaf_p256_point(chain: &[u8]) -> Option<&[u8]> {
         return None;
     }
     Some(point)
+}
+
+pub(crate) fn leaf_p256_point(chain: &[u8]) -> Option<&[u8]> {
+    let leaf = first_certificate_entry(chain)?;
+    let tbs = certificate_tbs(leaf)?;
+    let spki = subject_public_key_info(tbs)?;
+    p256_spki(spki)
 }

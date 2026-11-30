@@ -1,0 +1,322 @@
+module Tls.NativeReceive
+
+module App = Tls.ApplicationDriver
+module B = LowStar.Buffer
+module Driver = Tls.DriverProgress
+module Events = Tls.ConnectionLifetime
+module Hs = Tls.HandshakeDriver
+module HsBytes = Tls.HandshakeBytes
+module HS = FStar.HyperStack
+module Native = Tls.HttpTrace
+module Poll = Tls.ReactorPoll
+module Prefix = Tls.RecordPrefix
+module Reactor = Tls.Reactor
+module S = FStar.Seq
+module Snapshot = Tls.ReactorSnapshot
+module Streams = Tls.ApplicationBytes
+module U8 = FStar.UInt8
+module U32 = FStar.UInt32
+open Tls.Util
+open Tls.State
+open Tls.Conn
+
+#set-options "--fuel 2 --ifuel 1 --split_queries always --z3rlimit 400"
+
+private let application_input_preserves_phase (before after:HS.mem) (st:stb)
+    (wire:ibuf) (out:ibuf{B.length out >= 24}) (app:ibuf) (res:resb)
+  : Lemma (requires application_input_result before after st wire out app res)
+          (ensures phase_at after st == phase_at before st) =
+  let bytes = B.as_seq before wire in
+  if S.length bytes >= 5 then (
+    let length = read_be16 bytes 3 in
+    if length <= 16640 && 5 + length <= S.length bytes then
+      assert (application_record_result before after st bytes (S.index bytes 0) length out app res)
+  )
+
+private let alert_preserves_cipher_suite (before after:HS.mem) (st:stb)
+    (output:ibuf{B.length output >= 24}) (written:nat)
+  : Lemma
+      (requires alert_output before st 1uy 0uy (B.as_seq after output) written after)
+      (ensures phase_at after st == phase_at before st /\
+        Prefix.native_cipher_suite after st == Prefix.native_cipher_suite before st) =
+  assert (B.get after st (U32.v o_suite) == B.get before st (U32.v o_suite))
+
+private let read_yield_outcome (registered:Events.socket_interest) (register_ok:bool) : Tot Reactor.dispatch_outcome =
+  if registered = Events.WatchRead then Reactor.InterestUnchanged
+  else if register_ok then Reactor.InterestChanged Events.WatchRead
+  else Reactor.RegistrationFailed Events.WatchRead
+
+private let application_completion (registered:Events.socket_interest) (register_ok:bool)
+    (result:App.input_result) : Tot (option Reactor.dispatch_outcome) =
+  match result with
+  | App.NeedMore -> Some (read_yield_outcome registered register_ok)
+  | App.InputFailed | App.ShutdownOutputFailed _ -> Some Reactor.DriveFailed
+  | App.Delivered _ _ | App.Terminal _ _ -> None
+
+(* An empty pending wire span yields before the Rust input wrapper calls C. *)
+noextract let empty_receive_report (#now:nat) (#before:Reactor.state{Reactor.driving before})
+    (prior:Reactor.observations now before)
+    (live:Snapshot.iteration{Snapshot.agrees prior live /\ live.wire == S.empty /\
+      Driver.next_action (Snapshot.capture live) true (Some? live.reply) == Driver.ReceiveTls})
+    (register_ok:bool)
+  : GTot (report:Poll.received_record{
+      Poll.received_record_matches before live report /\
+      report.result == (if Reactor.Handshaking? before then Poll.HandshakeReceive None else Poll.ApplicationReceive None) /\
+      report.phase_before == live.native_phase /\ report.phase_after == live.native_phase /\
+      report.pending_wire == S.empty /\ report.pending_request == live.request /\
+      report.application == S.empty /\ report.output == S.empty /\ not report.closing}) =
+  Snapshot.receive_snapshot_has_abi_counts prior live;
+  S.slice_length live.wire;
+  let result = if Reactor.Handshaking? before then Poll.HandshakeReceive None else Poll.ApplicationReceive None in
+  let report:Poll.received_record = {
+    Poll.result = result;
+    phase_before = live.native_phase;
+    phase_after = live.native_phase;
+    suite_before = live.suite;
+    suite_after = live.suite;
+    gate_open_before = live.gate_open;
+    gate_open_after = live.gate_open;
+    pending_wire = S.empty;
+    pending_request = live.request;
+    application = S.empty;
+    output = S.empty;
+    closing = false;
+    completion = Some (read_yield_outcome live.registered register_ok);
+  } in
+  (match before with | Reactor.Handshaking _ -> () | Reactor.Established _ -> ());
+  report
+
+(* Compose the public input and close contracts with the Rust receive
+   projection. The old HTTP prefix comes from the guarded live snapshot.
+   Registration is the separately reported poller result on a read yield. *)
+noextract let application_receive_report
+    (#now:nat) (#c:App.connection{Reactor.driving (Reactor.Established c) /\
+      Reactor.action (Reactor.Established c) == Driver.ReceiveTls})
+    (#trace:App.history now c) (prior:Streams.observed_history now c trace) (at:nat{now <= at})
+    (live:Snapshot.iteration{Snapshot.agrees (Reactor.ApplicationHistory trace prior) live})
+    (before after closed:HS.mem) (st:stb{B.live before st /\ B.live after st /\ phase_at before st == 2uy /\
+      Prefix.native_cipher_suite before st == live.suite})
+    (wire:ibuf{B.live before wire /\ 0 < B.length wire /\ B.length wire == c.socket.drive.wire_pending /\
+      B.as_seq before wire == (Streams.collect_observed_bytes prior).wire.pending})
+    (out:ibuf{B.live after out /\ B.length out == 20480})
+    (app:ibuf{B.live after app /\ B.length app + c.socket.drive.request_pending == 8192})
+    (res:resb{B.live after res /\ application_input_result before after st wire out app res /\
+      B.get after st (U32.v o_suite) == B.get before st (U32.v o_suite) /\
+      result_bounds (B.as_seq after res) (B.length wire) (B.length app)})
+    (fallback:Hs.fallback_output false{
+      (B.get after res 3 == 2ul /\ B.get after res 1 == 0ul ==>
+        (match fallback with
+         | Some length -> B.live closed out /\ alert_output after st 1uy 0uy (B.as_seq closed out) length closed
+         | None -> True))})
+    (register_ok:bool)
+  : GTot (result:App.input_result{Native.reported_application_input after res fallback result /\
+        Snapshot.valid_receive_report live (Some result)} &
+      report:Poll.received_record{
+        Poll.received_record_matches (Reactor.Established c) live report /\
+        report.result == Poll.ApplicationReceive (Some result) /\
+        report.phase_before == U8.v (phase_at before st) /\
+        report.suite_before == Prefix.native_cipher_suite before st /\
+        (let h = if B.get after res 3 = 2ul && B.get after res 1 = 0ul && Some? fallback then closed else after in
+         report.phase_after == U8.v (phase_at h st) /\ report.suite_after == Prefix.native_cipher_suite h st) /\
+        report.pending_wire == S.slice (B.as_seq before wire) (U32.v (B.get after res 0)) (B.length wire) /\
+        report.application == S.slice (B.as_seq after app) 0 (U32.v (B.get after res 2)) /\
+        report.pending_request == S.append live.request report.application /\
+        (match result with
+         | App.Terminal _ emitted ->
+             let h = if B.get after res 3 = 2ul && B.get after res 1 = 0ul then closed else after in
+             emitted <= B.length out /\ report.output == S.slice (B.as_seq h out) 0 emitted
+         | _ -> report.output == S.empty)}) =
+  let reactor_prior = Reactor.ApplicationHistory trace prior in
+  Snapshot.capture_agrees reactor_prior live;
+  Snapshot.receive_snapshot_has_abi_counts reactor_prior live;
+  application_input_preserves_phase before after st wire out app res;
+  let (| result, _, data, _, _ |) =
+    Native.observe_native_application_input prior at live before after closed st wire out app res fallback register_ok in
+  let status = B.get after res 3 in
+  let uses_close = status = 2ul && B.get after res 1 = 0ul && Some? fallback in
+  let h = if uses_close then closed else after in
+  let consumed = U32.v (B.get after res 0) in
+  let delivered = U32.v (B.get after res 2) in
+  let appended = S.slice (B.as_seq after app) 0 delivered in
+  let output = match result with | App.Terminal _ _ -> data | _ -> S.empty in
+  S.lemma_len_slice (B.as_seq after app) 0 delivered;
+  S.lemma_len_slice (B.as_seq before wire) consumed (B.length wire);
+  (match fallback with
+   | Some length -> if uses_close then alert_preserves_cipher_suite after closed st out length
+   | None -> ());
+  assert (phase_at h st == 2uy);
+  assert (live.wire == B.as_seq before wire);
+  assert (Snapshot.receive_consumed (Some result) == consumed);
+  (match result with
+   | App.Delivered _ _ -> assert (data == appended)
+   | App.InputFailed -> assert False
+   | App.NeedMore | App.Terminal _ _ | App.ShutdownOutputFailed _ ->
+       S.lemma_empty appended;
+       S.append_empty_r live.request);
+  let classified = Poll.ApplicationReceive (Some result) in
+  let report:Poll.received_record = {
+    Poll.result = classified;
+    phase_before = U8.v (phase_at before st);
+    phase_after = U8.v (phase_at h st);
+    suite_before = live.suite;
+    suite_after = live.suite;
+    gate_open_before = live.gate_open;
+    gate_open_after = live.gate_open && not (Poll.receive_stops_gate classified);
+    pending_wire = S.slice (B.as_seq before wire) consumed (B.length wire);
+    pending_request = S.append live.request appended;
+    application = appended;
+    output = output;
+    closing = App.Terminal? result;
+    completion = application_completion live.registered register_ok result;
+  } in
+  let reg = report.completion = Some (Reactor.InterestChanged Events.WatchRead) in
+  let updated = Snapshot.after_application_receive live (Some result) data reg in
+  assert (updated.wire == report.pending_wire /\ updated.request == report.pending_request /\
+    updated.queued == report.output /\ updated.native_phase == report.phase_after /\
+    updated.closing == report.closing);
+  (match result with
+   | App.NeedMore -> assert (Poll.received_record_matches (Reactor.Established c) live report)
+   | App.InputFailed -> assert False
+   | App.Delivered _ _ -> assert (Poll.received_record_matches (Reactor.Established c) live report)
+   | App.Terminal _ _ -> assert (Poll.received_record_matches (Reactor.Established c) live report)
+   | App.ShutdownOutputFailed _ -> assert (Poll.received_record_matches (Reactor.Established c) live report));
+  (| result, report |)
+
+private let handshake_completion (registered:Events.socket_interest) (register_ok:bool)
+    (result:Hs.handshake_result) : Tot (option Reactor.dispatch_outcome) =
+  match result with
+  | Hs.NeedMore -> Some (read_yield_outcome registered register_ok)
+  | Hs.InputFailed | Hs.ShutdownOutputFailed _ -> Some Reactor.DriveFailed
+  | Hs.ServerFlight _ _ _ | Hs.CompatibilityCcs | Hs.ClientFinished _ | Hs.TerminalInput _ _ -> None
+
+(* In phase zero a failed entropy request returns before the native input
+   call. The Rust receive step leaves the buffered input uncommitted. *)
+noextract let handshake_entropy_failure_report
+    (#now:nat) (#c:Hs.connection{c.position == Hs.Driving /\
+      Driver.next_action c.drive true c.reply_active == Driver.ReceiveTls})
+    (#trace:Hs.history now c) (prior:HsBytes.observed_history now c trace)
+    (live:Snapshot.iteration{Snapshot.agrees (Reactor.HandshakeHistory trace prior) live /\
+      live.native_phase == 0 /\ 0 < S.length live.wire})
+  : GTot (report:Poll.received_record{
+      Poll.received_record_matches (Reactor.Handshaking c) live report /\
+      report.result == Poll.HandshakeReceive (Some Hs.InputFailed) /\
+      report.phase_before == 0 /\ report.phase_after == 0 /\
+      report.pending_wire == live.wire /\ report.pending_request == S.empty /\
+      report.application == S.empty /\ report.output == S.empty /\
+      not report.closing /\ report.completion == Some Reactor.DriveFailed}) =
+  let reactor_prior = Reactor.HandshakeHistory trace prior in
+  Snapshot.capture_agrees reactor_prior live;
+  Snapshot.receive_snapshot_has_abi_counts reactor_prior live;
+  S.slice_length live.wire;
+  {
+    Poll.result = Poll.HandshakeReceive (Some Hs.InputFailed);
+    phase_before = 0;
+    phase_after = 0;
+    suite_before = live.suite;
+    suite_after = live.suite;
+    gate_open_before = live.gate_open;
+    gate_open_after = false;
+    pending_wire = live.wire;
+    pending_request = S.empty;
+    application = S.empty;
+    output = S.empty;
+    closing = false;
+    completion = Some Reactor.DriveFailed;
+  }
+
+(* The handshake does not append HTTP bytes. Its raw result words and
+   native phase distinguish an incomplete record, a flight, CCS, Finished,
+   and the two outcomes of terminal output. *)
+noextract let handshake_receive_report
+    (#now:nat) (#c:Hs.connection{c.position == Hs.Driving /\
+      Driver.next_action c.drive true c.reply_active == Driver.ReceiveTls})
+    (#trace:Hs.history now c) (prior:HsBytes.observed_history now c trace) (at:nat{now <= at})
+    (live:Snapshot.iteration{Snapshot.agrees (Reactor.HandshakeHistory trace prior) live})
+    (before after closed:HS.mem) (st:stb{B.live before st /\ B.live after st})
+    (tr:trb{B.live after tr}) (chain:ibuf{B.live before chain /\ B.length chain <= 12000})
+    (pkey:ibuf{B.live before pkey /\ B.length pkey == 32}) (rnd:ibuf{B.live before rnd /\ B.length rnd == 96})
+    (wire:ibuf{B.live before wire /\ 0 < B.length wire /\ B.length wire == c.drive.wire_pending /\
+      B.as_seq before wire == (HsBytes.collect_observed_bytes prior).wire.pending})
+    (out:ibuf{B.live after out /\ B.length out == 20480})
+    (res:resb{B.live after res /\ Prefix.native_handshake_phase c before st /\
+      result_bounds (B.as_seq after res) (B.length wire) 8192 /\
+      handshake_input_result before after st (B.as_seq before wire) res /\
+      Prefix.handshake_cipher_preserved before after st res /\
+      (phase_at before st == 0uy /\ B.get after res 3 == 0ul /\ U32.v (B.get after res 0) > 0 ==>
+        9 <= B.length wire /\
+        reported_server_flight before after st tr chain pkey rnd wire out res
+          (read_be16 (B.as_seq before wire) 3))})
+    (fallback:Hs.fallback_output (phase_at after st = 0uy){
+      (B.get after res 3 == 2ul /\ B.get after res 1 == 0ul ==>
+        (match fallback with
+         | Some length -> B.live closed out /\ alert_output after st 1uy 0uy (B.as_seq closed out) length closed
+         | None -> True))})
+    (register_ok:bool)
+  : GTot (result:Hs.handshake_result{
+        Prefix.native_handshake_report c after st res fallback result /\ Snapshot.valid_handshake_report live (Some result)} &
+      report:Poll.received_record{
+        Poll.received_record_matches (Reactor.Handshaking c) live report /\
+        report.result == Poll.HandshakeReceive (Some result) /\
+        report.phase_before == U8.v (phase_at before st) /\
+        report.suite_before == Prefix.native_cipher_suite before st /\
+        (let h = if B.get after res 3 = 2ul && B.get after res 1 = 0ul && Some? fallback then closed else after in
+         report.phase_after == U8.v (phase_at h st) /\
+         report.suite_after == Prefix.native_cipher_suite h st /\
+         report.output == S.slice (B.as_seq h out) 0 (Snapshot.handshake_emitted (Some result))) /\
+        report.pending_wire == S.slice (B.as_seq before wire) (U32.v (B.get after res 0)) (B.length wire) /\
+        report.pending_request == S.empty /\ report.application == S.empty}) =
+  let reactor_prior = Reactor.HandshakeHistory trace prior in
+  Snapshot.capture_agrees reactor_prior live;
+  Snapshot.receive_snapshot_has_abi_counts reactor_prior live;
+  let (| result, next, output, _, _ |) =
+    Prefix.observe_native_handshake_input #now #c #trace prior live at before after closed st tr chain pkey rnd
+      wire out res fallback register_ok in
+  let use_close = B.get after res 3 = 2ul && B.get after res 1 = 0ul && Some? fallback in
+  let h = if use_close then closed else after in
+  let consumed = U32.v (B.get after res 0) in
+  (match fallback with
+   | Some length -> if use_close then alert_preserves_cipher_suite after closed st out length
+   | None -> ());
+  assert (phase_at h st == phase_at after st);
+  assert (live.wire == B.as_seq before wire);
+  assert (Snapshot.handshake_consumed (Some result) == consumed);
+  let classified = Poll.HandshakeReceive (Some result) in
+  let report:Poll.received_record = {
+    Poll.result = classified;
+    phase_before = U8.v (phase_at before st);
+    phase_after = U8.v (phase_at h st);
+    suite_before = live.suite;
+    suite_after = next.suite;
+    gate_open_before = live.gate_open;
+    gate_open_after = live.gate_open && not (Poll.receive_stops_gate classified);
+    pending_wire = S.slice (B.as_seq before wire) consumed (B.length wire);
+    pending_request = S.empty;
+    application = S.empty;
+    output = output;
+    closing = Hs.TerminalInput? result;
+    completion = handshake_completion live.registered register_ok result;
+  } in
+  let reg = report.completion = Some (Reactor.InterestChanged Events.WatchRead) in
+  let view = Snapshot.after_handshake_receive live (Some result) output reg in
+  (match result with
+   | Hs.InputFailed -> assert False
+   | Hs.NeedMore | Hs.ServerFlight _ _ _ | Hs.CompatibilityCcs | Hs.ClientFinished _
+   | Hs.TerminalInput _ _ | Hs.ShutdownOutputFailed _ ->
+       assert (view.wire == report.pending_wire /\ view.request == report.pending_request /\
+         view.queued == report.output /\ view.native_phase == report.phase_after /\ view.closing == report.closing);
+       assert (Poll.received_record_matches (Reactor.Handshaking c) live report));
+  (| result, report |)
+
+(* The deployment ties its credential bit to EverCrypt availability.
+   A matching protected snapshot then identifies a usable backend. *)
+let protected_snapshot_has_available_backend (#now:nat) (#c:Reactor.state)
+    (prior:Reactor.observations now c)
+    (live:Snapshot.iteration{Snapshot.agrees prior live})
+    (h:HS.mem) (st:stb)
+  : Lemma
+      (requires live.suite == Prefix.native_cipher_suite h st /\ Some? live.suite /\
+        (live.aes_enabled ==> EverCrypt.AEAD.aes128gcm_available ()))
+      (ensures Tls.Crypto.record_backend_available (B.get h st (U32.v o_suite))) =
+  match prior with
+  | Reactor.HandshakeHistory trace _ -> Hs.reachable_handshake_has_no_http_work trace
+  | Reactor.ApplicationHistory trace _ -> App.reachable_application_driver trace

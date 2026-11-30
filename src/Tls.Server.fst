@@ -197,6 +197,7 @@ val flight_part :
   -> Stack U32.t
      (requires fun h -> B.live h st /\ B.live h tr /\ B.live h chain /\ B.live h pkey /\ B.live h rnd /\ B.live h out /\ B.disjoint st tr /\ B.disjoint st chain /\ B.disjoint st pkey /\ B.disjoint st rnd /\ B.disjoint st out /\ B.disjoint tr chain /\ B.disjoint tr pkey /\ B.disjoint tr rnd /\ B.disjoint tr out /\ B.disjoint chain pkey /\ B.disjoint chain rnd /\ B.disjoint chain out /\ B.disjoint pkey rnd /\ B.disjoint pkey out /\ B.disjoint rnd out)
      (ensures fun h0 r h1 -> B.modifies (B.loc_union (B.loc_union (B.loc_buffer st) (B.loc_buffer tr)) (B.loc_buffer out)) h0 h1 /\
+        (U32.v r == 0 ==> phase_at h1 st == phase_at h0 st) /\
         U32.v r <= 20480 /\
         (write_record_ready (B.as_seq h0 st) /\
           plaintext_flight_ready (B.as_seq h0 st) (transcript h0 st tr) alpn
@@ -218,10 +219,6 @@ let flight_part st tr chain clen pkey rnd alpn out pos =
       let rb = B.sub out pos (U32.add fllen 22ul) in
       let built = get () in
       flight_preserves_traffic_state (B.as_seq h0 st) (B.as_seq built st);
-      S.lemma_index_slice (B.as_seq h0 st) 232 240 0;
-      S.lemma_index_slice (B.as_seq h0 st) 232 240 1;
-      S.lemma_index_slice (B.as_seq built st) 232 240 0;
-      S.lemma_index_slice (B.as_seq built st) 232 240 1;
       assert (write_record_ready (B.as_seq built st) <==> write_record_ready (B.as_seq h0 st));
       let n = send_rec st 22uy fb fllen rb in
       if n = 0ul then 0ul
@@ -270,6 +267,7 @@ let flight_part st tr chain clen pkey rnd alpn out pos =
 val note_hello : st:stb -> ad:B.buffer U8.t{B.length ad = 2} -> suite:U32.t -> alpn:U32.t
   -> Stack unit (requires fun h -> B.live h st /\ B.live h ad /\ B.disjoint st ad)
      (ensures fun h0 _ h1 -> B.modifies (B.loc_union (B.loc_buffer st) (B.loc_buffer ad)) h0 h1 /\
+        phase_at h1 st == phase_at h0 st /\
         B.get h1 st (U32.v o_suite) == FStar.Int.Cast.uint32_to_uint8 suite /\
         B.get h1 st (U32.v o_aesok) == B.get h0 st (U32.v o_aesok) /\
         B.get h1 ad 1 == (if alpn = 1ul then 1uy else 0uy))
@@ -358,8 +356,6 @@ private let ready_after_hello (state:state_bytes) (aes alpn:bool)
     (fun m ->
       assert (modeled_hello_transcript client aes rnd == Some messages);
       reveal_opaque (`%handshake_schedule) (handshake_schedule state m.shared_secret messages);
-      S.lemma_index_slice state 232 240 0;
-      S.lemma_index_slice state 232 240 1;
       ())
 
 let certify_hello (state:Spec.bytes{S.length state = 512}) (aes alpn:bool)
@@ -396,6 +392,7 @@ val complete_hello : st:stb -> tr:trb -> out:ibuf{B.length out = 20480} -> ad:B.
        B.modifies (B.loc_union (B.loc_union (B.loc_buffer st) (B.loc_buffer tr))
          (B.loc_union (B.loc_buffer out) (B.loc_buffer ad))) h0 h1 /\
        U32.v r == 95 + U32.v sl + (if U32.v sl = 0 then 0 else 6) /\
+       phase_at h1 st == phase_at h0 st /\
        B.get h1 ad 1 == B.get h0 ad 1 /\
        stored_trlen (B.as_seq h1 st) == S.length (transcript h1 st tr) /\
        established_hello (B.as_seq h1 st) (B.get h0 st (U32.v o_aesok) = 1uy)
@@ -459,6 +456,7 @@ val hello_part :
      (requires fun h -> B.live h st /\ B.live h tr /\ B.live h rnd /\ B.live h inp /\ B.live h out /\ B.live h ad /\ B.disjoint st tr /\ B.disjoint st rnd /\ B.disjoint st inp /\ B.disjoint st out /\ B.disjoint st ad /\ B.disjoint tr rnd /\ B.disjoint tr inp /\ B.disjoint tr out /\ B.disjoint tr ad /\ B.disjoint rnd inp /\ B.disjoint rnd out /\ B.disjoint rnd ad /\ B.disjoint inp out /\ B.disjoint inp ad /\ B.disjoint out ad)
      (ensures fun h0 r h1 -> B.modifies (B.loc_union (B.loc_union (B.loc_buffer st) (B.loc_buffer tr))
                                 (B.loc_union (B.loc_buffer out) (B.loc_buffer ad))) h0 h1 /\ U32.v r <= 171 /\
+       phase_at h1 st == phase_at h0 st /\
        (U32.v r <> 0 <==> server_hello_ready (S.slice (B.as_seq h0 inp) 9 (5 + U32.v rlen))
          (B.get h0 st (U32.v o_aesok) = 1uy) (B.as_seq h0 rnd)) /\
        (U32.v r <> 0 ==> stored_trlen (B.as_seq h1 st) == S.length (transcript h1 st tr) /\
@@ -552,6 +550,7 @@ val do_ch :
      (requires fun h -> B.live h st /\ B.live h tr /\ B.live h chain /\ B.live h pkey /\ B.live h rnd /\ B.live h inp /\ B.live h out /\ B.live h ad /\ B.disjoint st tr /\ B.disjoint st chain /\ B.disjoint st pkey /\ B.disjoint st rnd /\ B.disjoint st inp /\ B.disjoint st out /\ B.disjoint st ad /\ B.disjoint tr chain /\ B.disjoint tr pkey /\ B.disjoint tr rnd /\ B.disjoint tr inp /\ B.disjoint tr out /\ B.disjoint tr ad /\ B.disjoint chain pkey /\ B.disjoint chain rnd /\ B.disjoint chain inp /\ B.disjoint chain out /\ B.disjoint chain ad /\ B.disjoint pkey rnd /\ B.disjoint pkey inp /\ B.disjoint pkey out /\ B.disjoint pkey ad /\ B.disjoint rnd inp /\ B.disjoint rnd out /\ B.disjoint rnd ad /\ B.disjoint inp out /\ B.disjoint inp ad /\ B.disjoint out ad)
      (ensures fun h0 r h1 -> B.modifies (B.loc_union (B.loc_union (B.loc_buffer st) (B.loc_buffer tr))
                                 (B.loc_union (B.loc_buffer out) (B.loc_buffer ad))) h0 h1 /\ U32.v r <= 20480 /\
+       (U32.v r == 0 ==> phase_at h1 st == phase_at h0 st) /\
        (server_flight_ready (S.slice (B.as_seq h0 inp) 5 (5 + U32.v rlen))
          (B.get h0 st (U32.v o_aesok) = 1uy) (B.as_seq h0 chain) (B.as_seq h0 pkey) (B.as_seq h0 rnd) ==>
          U32.v r <> 0) /\
@@ -594,3 +593,33 @@ let do_ch st tr chain clen pkey rnd inp rlen out ad =
     end
   end
 #pop-options
+
+let established_handshake_selects_suite (state:state_bytes) (aes alpn:bool)
+    (client:Spec.bytes{S.length client <= 4100}) (rnd:Spec.bytes{S.length rnd = 96})
+    (messages:Spec.bytes{S.length messages <= 20480})
+    (chain:Spec.bytes{S.length chain <= 12000}) (key:Spec.bytes{S.length key = 32}) (wire:Spec.bytes)
+  : Lemma
+      (requires established_handshake state aes client rnd messages alpn chain key wire)
+      (ensures 4 <= S.length client /\
+        (let suite = S.index state (U32.v o_suite) in
+         U8.v suite == H.client_suite (S.slice client 4 (S.length client)) aes /\
+         (suite == 1uy \/ suite == 3uy) /\ (suite == 1uy ==> aes))) =
+  let conclusion = 4 <= S.length client /\
+    (let suite = S.index state (U32.v o_suite) in
+     U8.v suite == H.client_suite (S.slice client 4 (S.length client)) aes /\
+     (suite == 1uy \/ suite == 3uy) /\ (suite == 1uy ==> aes)) in
+  reveal_opaque (`%established_handshake) (established_handshake state aes client rnd messages alpn chain key wire);
+  FStar.Classical.exists_elim conclusion #hello_checkpoint
+    #(handshake_matches state aes client rnd messages alpn chain key wire) () (fun hello ->
+      let initial = hello.hello_state in
+      let transcript = hello.hello_messages in
+      reveal_opaque (`%established_hello)
+        (established_hello initial aes alpn client rnd transcript hello.hello_wire);
+      reveal_opaque (`%completed_flight)
+        (completed_flight initial state transcript messages alpn chain key rnd hello.protected_wire);
+      FStar.Classical.exists_elim conclusion #hello_material
+        #(hello_matches initial aes alpn client rnd transcript hello.hello_wire) () (fun _ ->
+          H.select_enabled_suite (S.slice client 4 (S.length client)) aes;
+          FStar.Classical.exists_elim conclusion #(plain:Spec.bytes{S.length plain <= 12300})
+            #(fun p -> flight_result initial state transcript messages alpn chain key rnd p hello.protected_wire)
+            () (fun _ -> ())))

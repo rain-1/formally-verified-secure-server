@@ -69,6 +69,15 @@ PY'
 echo "== TLS 1.3"
 check "TLS startup requires the first certificate to match the signing key" \
   'python3 test/tls_credentials.py "$BIN"'
+check "pre-handshake close returns a plaintext alert and EOF" 'python3 - <<PY
+import socket
+
+alert = bytes((21, 3, 3, 0, 2, 1, 0))
+with socket.create_connection(("127.0.0.1", 18443), timeout=2) as sock:
+    sock.sendall(alert)
+    reply = sock.makefile("rb").read(8)
+assert reply == alert, reply
+PY'
 check "openssl s_client + cert verify (ChaCha20)" \
   '(printf "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"; sleep 0.5) | openssl s_client -connect 127.0.0.1:18443 -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -CAfile test/tls/cert.pem -verify_return_error -quiet -servername localhost 2>&1 | grep -q "<h1>hello"'
 check "openssl s_client + cert verify (AES-128-GCM)" \

@@ -16,3 +16,7 @@ noextract val encrypt :
 noextract val decrypt :
   key -> nonce -> header -> c:bytes{16 <= S.length c /\ S.length c <= 16640} ->
   option (p:bytes{S.length p = S.length c - 16})
+
+noextract val opens_own_seal :
+  k:key -> iv:nonce -> aad:header -> plain:bytes{S.length plain <= 16624} ->
+  Lemma (decrypt k iv aad (encrypt k iv aad plain) == Some plain)

@@ -186,7 +186,7 @@ let rec inc_seq seq i =
   reveal_opaque (`%incremented_prefix)
     (incremented_prefix (B.as_seq h0 seq) (B.as_seq h1 seq) (U32.v i))
 
-(* sequence numbers are limited to < 2^48: never wraps *)
+(* The receive-side sequence cannot reach 64-bit wraparound. *)
 val seq_ok : seq:ibuf{B.length seq = 8}
   -> Stack bool (requires fun h -> B.live h seq)
      (ensures fun h0 r h1 -> h0 == h1 /\
@@ -195,6 +195,24 @@ let seq_ok seq =
   let a = B.index seq 0ul in
   let b = B.index seq 1ul in
   a = 0uy && b = 0uy
+
+(* AES-GCM gets at most 2^24 protected records per write epoch. The
+   ChaCha20-Poly1305 write epoch retains the existing 2^48 ceiling. *)
+noextract let write_sequence_in_range (suite:U8.t) (seq:Spec.bytes{S.length seq = 8}) : prop =
+  S.index seq 0 == 0uy /\ S.index seq 1 == 0uy /\
+  (suite == 1uy ==> S.index seq 2 == 0uy /\ S.index seq 3 == 0uy /\ S.index seq 4 == 0uy)
+
+val write_seq_ok : suite:U8.t -> seq:ibuf{B.length seq = 8}
+  -> Stack bool (requires fun h -> B.live h seq)
+     (ensures fun h0 r h1 -> h0 == h1 /\ (r <==> write_sequence_in_range suite (B.as_seq h0 seq)))
+let write_seq_ok suite seq =
+  let within_range = seq_ok seq in
+  if within_range && suite = 1uy then
+    let a = B.index seq 2ul in
+    let b = B.index seq 3ul in
+    let c = B.index seq 4ul in
+    a = 0uy && b = 0uy && c = 0uy
+  else within_range
 
 inline_for_extraction let max_plain : U32.t = 16384ul
 inline_for_extraction let inner_cap : U32.t = 16400ul
@@ -213,7 +231,7 @@ let record_slices (b:Spec.bytes) (ilen:nat{ilen + 21 <= S.length b})
     (S.append (S.slice b 0 5) (S.append (S.slice b 5 (5 + ilen)) (S.slice b (5 + ilen) (ilen + 21))))
 
 (* Encrypt [plain||ctype]. A zero result means the AEAD backend failed, and
-   the output must be discarded. Caller checks seq_ok before sealing. *)
+   the output must be discarded. Caller checks the write budget before sealing. *)
 noextract let record_backend_available (suite:U8.t) : bool =
   suite <> 1uy || EverCrypt.AEAD.aes128gcm_available ()
 
@@ -223,7 +241,7 @@ val seal : key:ibuf{B.length key = 32} -> iv:ibuf{B.length iv = 12} -> seq:ibuf{
   -> Stack U32.t
      (requires fun h -> B.live h key /\ B.live h iv /\ B.live h seq /\ B.live h plain /\ B.live h out /\
         B.disjoint out key /\ B.disjoint out iv /\ B.disjoint out seq /\ B.disjoint out plain /\
-        B.disjoint seq key /\ B.disjoint seq iv)
+        B.disjoint seq key /\ B.disjoint seq iv /\ write_sequence_in_range suite (B.as_seq h seq))
      (ensures fun h0 r h1 -> B.modifies (B.loc_union (B.loc_buffer out) (B.loc_buffer seq)) h0 h1 /\
         (r <> 0ul <==> record_backend_available suite) /\
         (if r = 0ul then B.as_seq h1 seq == B.as_seq h0 seq
@@ -307,6 +325,7 @@ val unseal : key:ibuf{B.length key = 32} -> iv:ibuf{B.length iv = 12} -> seq:ibu
         B.disjoint seq hdr /\ B.disjoint seq body)
      (ensures fun h0 r h1 -> B.modifies (B.loc_union (B.loc_buffer inner) (B.loc_buffer seq)) h0 h1 /\
         (if r = 0ul then
+           record_backend_available suite /\
            decrypt_record suite (B.as_seq h0 key) (B.as_seq h0 iv) (B.as_seq h0 seq)
              (B.as_seq h0 hdr) (B.as_seq h0 body) == Some (B.as_seq h1 inner) /\
            incremented_prefix (B.as_seq h0 seq) (B.as_seq h1 seq) 8
@@ -341,6 +360,7 @@ let unseal key iv seq hdr body n inner suite =
           (B.as_seq before hdr) (S.append (B.as_seq before ct) (B.as_seq before tag)));
       let e = EverCrypt.AEAD.decrypt_expand_aes128_gcm k16 nonce 12ul hdr 5ul ct ctl tag inner in
       let hh = get () in
+      assert (e = 0uy ==> record_backend_available suite);
       assert (e = 0uy ==>
         decrypt_record suite (B.as_seq h0 key) (B.as_seq h0 iv) (B.as_seq h0 seq)
           (B.as_seq h0 hdr) (B.as_seq h0 body) == Some (B.as_seq hh inner));

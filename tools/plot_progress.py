@@ -158,7 +158,7 @@ def draw(snapshots, output):
         minimum = 7 * (len(ordered) - i - 1)
         label_y = max(minimum, min(percent, label_y - 7))
         _, color, _ = STATUS_STYLES[status]
-        display_percent = f"{percent:.1f}".removesuffix(".0")
+        display_percent = f"{percent:.2f}".rstrip("0").rstrip(".")
         axis.annotate(
             f"{label} · {display_percent}% ({fraction})", xy=(last, percent), xytext=(1.05, label_y),
             textcoords=axis.get_yaxis_transform(), va="center", color=color, fontsize=10,
