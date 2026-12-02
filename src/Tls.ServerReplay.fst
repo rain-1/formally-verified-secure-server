@@ -1,0 +1,226 @@
+module Tls.ServerReplay
+
+module Batch = Tls.ServerBatch
+module Events = Tls.ConnectionLifetime
+module Http = Tls.HttpTrace
+module List = FStar.List.Tot
+module Loop = Tls.ServerLoop
+module Seq = FStar.Seq
+module U128 = FStar.UInt128
+
+#set-options "--fuel 2 --ifuel 1 --split_queries always --z3rlimit 250"
+
+(* This is the ordered TLS projection of the Rust server observer. A
+   failed wait needs its error tag for replay. The Rust error is also
+   available to the caller that captured it. *)
+noeq type server_callback =
+  | Started : site:Http.http_site -> aes:option bool -> time:U128.t -> server_callback
+  | Wait of Batch.wait_observation
+  | Admission of Batch.admission_callback
+  | Socket of Batch.dispatch_callback
+  | Timer of U128.t
+  | Idle of Loop.idle_callback
+  | Shutdown : success:bool -> time:U128.t -> server_callback
+  | Dropped of Loop.shutdown_callback
+
+noeq type callback_prefix (#a:Type0) (wrap:a -> server_callback) (input:list server_callback) = {
+  rows: list a;
+  suffix: (remaining:list server_callback{
+    input == List.append (List.map wrap rows) remaining /\ List.length remaining <= List.length input});
+}
+
+private let rec take_rows (#a:Type0) (wrap:a -> server_callback)
+    (read:(row:server_callback -> Tot (option (decoded:a{wrap decoded == row}))))
+    (input:list server_callback)
+  : Tot (rows:list a & remaining:list server_callback{
+      input == List.append (List.map wrap rows) remaining /\ List.length remaining <= List.length input})
+    (decreases input) =
+  match input with
+  | [] -> (| [], [] |)
+  | first :: rest ->
+      match read first with
+      | None -> (| [], input |)
+      | Some row ->
+          let (| rows, remaining |) = take_rows wrap read rest in
+          (| row :: rows, remaining |)
+
+private let idle_row (row:server_callback)
+  : Tot (option (decoded:Loop.idle_callback{Idle decoded == row})) =
+  match row with | Idle report -> Some report | _ -> None
+
+private let dropped_row (row:server_callback)
+  : Tot (option (decoded:Loop.shutdown_callback{Dropped decoded == row})) =
+  match row with | Dropped report -> Some report | _ -> None
+
+(* Every notification's socket stream ends at its table report, also for
+   a stale token. The dispatch checker validates all tags and wake rows. *)
+private let rec take_socket (input:list server_callback)
+  : Tot (option (callback_prefix Socket input)) (decreases input) =
+  match input with
+  | Socket (Batch.TableCallback table) :: rest ->
+      Some {rows = [Batch.TableCallback table]; suffix = rest}
+  | Socket (Batch.WakeCallback wake) :: rest ->
+      (match take_socket rest with
+       | None -> None
+       | Some taken -> Some {rows = Batch.WakeCallback wake :: taken.rows; suffix = taken.suffix})
+  | _ -> None
+
+private noextract noeq type listener_pass (aes:bool) (input:list server_callback) = {
+  admitted: callback_prefix Admission input;
+  failed: bool;
+  after: Loop.loop_state aes;
+}
+
+private noextract let rec check_listener_rows (aes:bool) (attempts:nat)
+    (before:Loop.loop_state aes) (input:list server_callback)
+  : GTot (option (listener_pass aes input)) (decreases attempts) =
+  if attempts = 0 then
+    Some {admitted = {rows = []; suffix = input}; failed = false; after = before}
+  else
+    let remaining : (count:nat{count < attempts}) = attempts - 1 in
+    match input with
+    | Admission raw :: rest ->
+        (match Batch.check_admission_callback aes before raw with
+         | None -> None
+         | Some report ->
+             let (| control, after |) = Batch.apply_admission_report aes before report in
+             match control with
+             | Batch.StopAccept | Batch.AbortListener ->
+                 Some {admitted = {rows = [raw]; suffix = rest};
+                   failed = Batch.AbortListener? control; after}
+             | Batch.ContinueAccept ->
+                 (match check_listener_rows aes remaining after rest with
+                  | None -> None
+                  | Some tail ->
+                      Some {admitted = {rows = raw :: tail.admitted.rows; suffix = tail.admitted.suffix};
+                        failed = tail.failed; after = tail.after}))
+    | _ -> None
+
+noextract noeq type batch_progress (aes:bool) (ready:list Batch.raw_event) (input:list server_callback) = {
+  visited: list Batch.raw_event;
+  unvisited: (rest:list Batch.raw_event{ready == List.append visited rest});
+  consumed: list server_callback;
+  pending: (remaining:list server_callback{
+    input == List.append consumed remaining /\ List.length remaining <= List.length input});
+  failed: (failure:bool{not failure ==> unvisited == []});
+  after: Loop.loop_state aes;
+}
+
+(* A malformed row rejects the capture. A verified listener error ends
+   the batch and leaves the kernel suffix unvisited. *)
+noextract let rec check_ready_rows (aes:bool) (before:Loop.loop_state aes)
+    (ready:list Batch.raw_event) (input:list server_callback) (native:Batch.native_observers aes)
+  : GTot (option (batch_progress aes ready input)) (decreases ready) =
+  match ready with
+  | [] ->
+      Some {visited = []; unvisited = []; consumed = []; pending = input; failed = false; after = before}
+  | first :: rest ->
+      let checked : option
+          (used:list server_callback & pending:list server_callback{
+             input == List.append used pending /\ List.length pending <= List.length input} &
+           bool & Loop.loop_state aes) =
+        match Batch.target first with
+        | Batch.Listener ->
+            (match check_listener_rows aes 128 before input with
+             | None -> None
+             | Some pass ->
+                 Some (| List.map Admission pass.admitted.rows, pass.admitted.suffix, pass.failed, pass.after |))
+        | Batch.Connection id mask ->
+            (match take_socket input with
+             | None -> None
+             | Some taken ->
+                 let (| accepted, after |) = Batch.apply_socket_callback_stream aes before id mask taken.rows native in
+                 if accepted then Some (| List.map Socket taken.rows, taken.suffix, false, after |)
+                 else None) in
+      match checked with
+      | None -> None
+      | Some (| used, pending, failed, after |) ->
+          if failed then
+            Some {visited = [first]; unvisited = rest; consumed = used; pending; failed; after}
+          else
+            (match check_ready_rows aes after rest pending native with
+             | None -> None
+             | Some tail ->
+                 List.append_assoc used tail.consumed tail.pending;
+                 Some {visited = first :: tail.visited; unvisited = tail.unvisited;
+                   consumed = List.append used tail.consumed; pending = tail.pending;
+                   failed = tail.failed; after = tail.after})
+
+noextract noeq type completed_run (aes:bool) (site:Http.http_site) = {
+  success: bool;
+  shutdown_at: U128.t;
+  final: (state:Loop.loop_state aes{state.present == []});
+}
+
+private noextract let check_shutdown (aes:bool) (#site:Http.http_site) (expected:bool)
+    (before:Loop.loop_state aes) (earliest:nat) (input:list server_callback)
+  : GTot (option (completed_run aes site)) =
+  match input with
+  | Shutdown success raw :: drops ->
+      if success <> expected then None
+      else
+        let (| rows, pending |) = take_rows Dropped dropped_row drops in
+        if not (Nil? pending) then None
+        else
+          (match Batch.check_clock_sample aes before earliest raw with
+           | None -> None
+           | Some at ->
+               (match Loop.apply_shutdown_callbacks aes before at rows with
+                | None -> None
+                | Some final -> Some {success; shutdown_at = raw; final}))
+  | _ -> None
+
+private noextract let check_timer (aes:bool) (#site:Http.http_site)
+    (before:Batch.iteration_state aes site) (current:Loop.loop_state aes) (input:list server_callback)
+  : GTot (option (after:Batch.iteration_state aes site & pending:list server_callback{
+      List.length pending <= List.length input})) =
+  match input with
+  | Timer raw :: rest ->
+      (match Batch.check_clock_sample aes current before.checked_at raw with
+       | None -> None
+       | Some at ->
+           if Batch.timer_due before at then
+             let (| rows, pending |) = take_rows Idle idle_row rest in
+             (match Loop.apply_idle_callbacks aes current at rows with
+              | None -> None
+              | Some after ->
+                  assert (List.length pending <= List.length rest);
+                  Some (| Batch.advance_timer before after at, pending |))
+           else Some (| Batch.advance_timer before current at, rest |))
+  | _ -> None
+
+private noextract let rec check_started (aes:bool) (#site:Http.http_site)
+    (before:Batch.iteration_state aes site) (input:list server_callback)
+    (native:Batch.native_observers aes{native.http.site == site})
+  : GTot (option (completed_run aes site)) (decreases (List.length input)) =
+  match input with
+  | Wait Batch.StopRequested :: rest ->
+      check_shutdown aes true before.current before.checked_at rest
+  | Wait Batch.WaitFailed :: rest ->
+      check_shutdown aes false before.current before.checked_at rest
+  | Wait (Batch.WaitReady storage count) :: rest ->
+      (match Events.checked_epoll_batch storage count with
+       | None -> check_shutdown aes false before.current before.checked_at rest
+       | Some ready ->
+           (match check_ready_rows aes before.current (Seq.seq_to_list ready) rest native with
+            | None -> None
+            | Some batch ->
+                if batch.failed then check_shutdown aes false batch.after before.checked_at batch.pending
+                else
+                  (match check_timer aes before batch.after batch.pending with
+                   | None -> None
+                   | Some (| after, pending |) ->
+                       assert (List.length pending <= List.length rest);
+                       check_started aes after pending native)))
+  | _ -> None
+
+(* Only a complete TLS run is accepted. The startup observation supplies
+   the same site and cipher capability used by replay through shutdown. *)
+noextract let check_run (aes:bool) (input:list server_callback) (native:Batch.native_observers aes)
+  : GTot (option (completed_run aes native.http.site)) =
+  match input with
+  | Started site tls_aes at :: rest ->
+      if tls_aes = Some aes && site = native.http.site then
+        check_started aes (Batch.start_iterations aes site at) rest native
+      else None
+  | _ -> None
