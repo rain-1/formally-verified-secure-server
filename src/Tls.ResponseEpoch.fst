@@ -24,6 +24,53 @@ open Tls.Util
 
 #set-options "--fuel 2 --ifuel 1 --split_queries always --z3rlimit 400"
 
+noextract noeq type measured_seal_call = {
+  seal_before: HS.mem;
+  seal_after: HS.mem;
+  seal_state: st:stb{B.live seal_before st /\ B.live seal_after st};
+  seal_plain: plain:ibuf{B.live seal_before plain /\ B.length plain <= 16384};
+  seal_out: out:ibuf{B.live seal_after out /\ B.length out >= B.length seal_plain + 22};
+  seal_word: n:U32.t{Trace.successful_application_seal seal_before seal_after
+    seal_state seal_plain seal_out (U32.v n)};
+}
+
+noextract let seal_call_bytes (call:measured_seal_call)
+  : GTot (bytes:Tls.Spec.bytes{S.length bytes == U32.v call.seal_word}) =
+  let output = B.as_seq call.seal_after call.seal_out in
+  S.lemma_len_slice output 0 (U32.v call.seal_word);
+  S.slice output 0 (U32.v call.seal_word)
+
+(* A successful public seal produces a witness over the actual plaintext,
+   state, and ciphertext buffers. A zero return preserves the state. *)
+noextract
+val seal_with_witness : st:stb -> plain:ibuf -> len:U32.t{U32.v len == B.length plain /\ U32.v len <= 16384}
+  -> out:ibuf{B.length out >= U32.v len + 22}
+  -> Stack U32.t
+    (requires fun h -> B.live h st /\ B.live h plain /\ B.live h out /\
+      B.disjoint st plain /\ B.disjoint st out /\ B.disjoint plain out)
+    (ensures fun before word after ->
+      B.modifies (B.loc_union (B.loc_buffer out) (B.loc_buffer st)) before after /\
+      (if word = 0ul then B.as_seq after st == B.as_seq before st
+       else exists (call:measured_seal_call). call.seal_before == before /\ call.seal_after == after /\
+         call.seal_state == st /\ call.seal_plain == plain /\ call.seal_out == out /\ call.seal_word == word))
+
+let seal_with_witness st plain len out =
+  let before = get () in
+  let word = Conn.seal_app st plain len out in
+  let after = get () in
+  if word <> 0ul then (
+    let capture () : Lemma
+      (exists (call:measured_seal_call). call.seal_before == before /\ call.seal_after == after /\
+        call.seal_state == st /\ call.seal_plain == plain /\ call.seal_out == out /\ call.seal_word == word) =
+      let call : measured_seal_call = {
+        seal_before = before; seal_after = after; seal_state = st;
+        seal_plain = plain; seal_out = out; seal_word = word} in
+      FStar.Classical.exists_intro
+        (fun c -> c.seal_before == before /\ c.seal_after == after /\ c.seal_state == st /\
+          c.seal_plain == plain /\ c.seal_out == out /\ c.seal_word == word) call in
+    capture ());
+  word
+
 noextract noeq type measured_close_call = {
   before: HS.mem;
   after: HS.mem;
