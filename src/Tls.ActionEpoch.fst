@@ -2,16 +2,19 @@ module Tls.ActionEpoch
 
 module Accept = Tls.AcceptWake
 module App = Tls.ApplicationDriver
+module AppReceive = Tls.ApplicationReceiveEpoch
 module B = LowStar.Buffer
 module Driver = Tls.DriverProgress
 module Epoch = Tls.ConnectionEpoch
 module Events = Tls.ConnectionLifetime
 module Gate = Tls.ReceiveGateEpoch
 module Hs = Tls.HandshakeDriver
+module HsReceive = Tls.HandshakeReceiveEpoch
 module Http = Tls.HttpTrace
 module Native = Tls.NativeReceive
 module Poll = Tls.ReactorPoll
 module PollEpoch = Tls.PollEpoch
+module Prefix = Tls.RecordPrefix
 module Reactor = Tls.Reactor
 module Response = Tls.ResponseEpoch
 module Seq = FStar.Seq
@@ -993,6 +996,107 @@ noextract let native_receive_for_callback (aes:bool) (#now:nat)
     Some (| (| decoded.destination, decoded.transition |), final, transferred |)
   ) else None
 
+noextract type observe_receive_call =
+  State.state_bytes -> Seq.seq U8.t -> Native.input_call_report -> GTot (option Native.measured_receive_call)
+
+#push-options "--z3rlimit 600"
+private noextract let certify_captured_receive (aes:bool) (measure:observe_receive_call) (#now:nat)
+    (before:Reactor.state{Reactor.driving before}) (prior:Reactor.observations now before)
+    (live:Snapshot.iteration{Snapshot.agrees prior live /\ selected live == Driver.ReceiveTls})
+    (completed:Reactor.dispatch_outcome)
+    (sample:receive_callback{receive_callback_agrees before live completed sample})
+    (stage:Epoch.epoch) (current:Epoch.invariant aes prior stage)
+  : GTot (option (native_step_report aes prior stage
+      (decode_operation before prior live #completed (ReceivedRecord sample)))) =
+  Snapshot.receive_snapshot_has_abi_counts prior live;
+  Snapshot.capture_agrees prior live;
+  let Some report = receive_from_callback sample completed in
+  let register_ok = completed = Reactor.InterestChanged Events.WatchRead in
+  match sample.native_input with
+  | None ->
+      (match before with
+       | Reactor.Handshaking _ ->
+           (match current with
+            | Epoch.BeforeFlight _ ->
+                if live.native_phase = 0 && 0 < Seq.length live.wire then (
+                  let Reactor.HandshakeHistory trace seen = prior in
+                  let (| actual, next, step, certificate |) =
+                    HsReceive.observe_handshake_without_input_call aes seen now live true stage register_ok in
+                  if actual = report then
+                    native_receive_for_callback aes before prior live completed sample report
+                      (| Reactor.handshake_destination next, step |) #stage #(Epoch.HandshakeStopped None) certificate
+                  else None
+                ) else None
+            | _ -> None)
+       | Reactor.Established _ -> None)
+  | Some words ->
+      (match Epoch.native_snapshot stage with
+       | None -> None
+       | Some expected_state ->
+           (match measure expected_state live.wire words with
+            | None -> None
+            | Some captured ->
+                let input = captured.input in
+                let _ = input.input_checked in
+                let old = input.input_before in
+                let st = input.input_state in
+                let wire = input.input_wire in
+                let actual_state = B.as_seq old st in
+                let actual_wire = B.as_seq old wire in
+                if Native.measured_input_report input <> words || captured.close_word <> sample.fallback_close_word ||
+                   not (Seq.eq expected_state actual_state && Seq.eq live.wire actual_wire) then None
+                else (
+                  Seq.lemma_eq_elim expected_state actual_state;
+                  Seq.lemma_eq_elim live.wire actual_wire;
+                  let suite = Prefix.native_cipher_suite old st in
+                  let phase = State.phase_at old st in
+                  match before with
+                  | Reactor.Handshaking c ->
+                      let Reactor.HandshakeHistory trace seen = prior in
+                      let expected_phase = if Hs.WaitingForHello? c.handshake then 0uy else 1uy in
+                      let aes_ok = B.get old st (U32.v State.o_aesok) = 1uy in
+                      if phase <> expected_phase || suite <> c.suite || (phase = 0uy && aes_ok <> c.aes_enabled) ||
+                         not (Epoch.Initial? stage || Epoch.Waiting? stage) then None
+                      else (
+                        assert (HsReceive.handshake_snapshot stage actual_state);
+                        let plaintext = State.phase_at captured.input.input_after captured.input.input_state = 0uy in
+                        match Native.check_captured_fallback captured plaintext with
+                        | None -> None
+                        | Some (| fallback, word_matches |) ->
+                            let _ = word_matches in
+                            let (| _, actual, next, step, (| _, final, certificate |) |) =
+                              HsReceive.observe_handshake_receive aes seen now live old
+                                captured.input.input_after captured.closed captured.input.input_state
+                                input.input_transcript input.input_chain input.input_key input.input_entropy wire
+                                captured.input.input_output captured.input.input_result
+                                fallback captured.close_word register_ok stage current in
+                            if actual = report then
+                              native_receive_for_callback aes before prior live completed sample report
+                                (| Reactor.handshake_destination next, step |) #stage #final certificate
+                            else None)
+                  | Reactor.Established c ->
+                      (match current with
+                       | Epoch.Established model (Some state) witness ->
+                           if phase <> 2uy || suite <> live.suite then None
+                           else (
+                             let Reactor.ApplicationHistory trace seen = prior in
+                             let Wake.Live _ _ _ history = witness in
+                             match Native.check_captured_fallback captured false with
+                             | None -> None
+                             | Some (| fallback, word_matches |) ->
+                                 let _ = word_matches in
+                                 let (| _, actual, next, step, (| _, native, certificate |) |) =
+                                   AppReceive.observe_application_receive aes seen now live model old
+                                     captured.input.input_after captured.closed captured.input.input_state
+                                     history wire captured.input.input_output input.input_application captured.input.input_result
+                                     fallback captured.close_word register_ok in
+                                 if actual = report then
+                                   native_receive_for_callback aes before prior live completed sample report
+                                     (| Reactor.Established next, step |) #stage #(Epoch.Application model native) certificate
+                                 else None)
+                       | _ -> None))))
+#pop-options
+
 noextract noeq type certified_operation (aes:bool) (#now:nat) (#before:Reactor.state)
     (prior:Reactor.observations now before) (stage:Epoch.epoch) (decoded:operation_step prior) = {
   result_epoch: Epoch.epoch;
@@ -1067,21 +1171,14 @@ private noextract let measured_native_step (aes:bool) (#now:nat) (#before:Reacto
   (match decoded.transition with | Reactor.HandshakeStep _ _ _ | Reactor.ApplicationStep _ _ _ -> ());
   (| measured, final, witness |)
 
-(* The operation-specific observers supply their existing native contracts.
-   A receive witness must describe the same callback and the same clock. *)
-noextract let observe_action_from_native (aes:bool) (receive:observe_certified_receive aes)
+(* Each witness must agree with the callback and the current native epoch. *)
+noextract let observe_action_from_native (aes:bool) (receive:observe_receive_call)
     (seal:observe_seal_call) (close:observe_close_call)
   : observe_native_action aes =
   fun #now #before prior live completed sample decoded stage current ->
     match sample with
     | ReceivedRecord received ->
-        Snapshot.receive_snapshot_has_abi_counts prior live;
-        let Some report = receive_from_callback received completed in
-        let (| native_time, actual, calls, final, witness |) = receive before prior live stage current in
-        if native_time = now && actual = report && calls.input_call = received.native_input &&
-           calls.fallback_close_word = received.fallback_close_word then
-          Some (measured_native_step aes prior stage decoded final witness)
-        else None
+        certify_captured_receive aes receive before prior live completed received stage current
     | StagedResponse report ->
         if report.seal_ok then
           let observed = Poll.apply_observed_response_seal_report before prior live now report in

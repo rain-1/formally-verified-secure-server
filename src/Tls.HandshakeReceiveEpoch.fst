@@ -161,11 +161,7 @@ noextract let observe_handshake_receive
          length <= 16640 /\ 5 + length <= B.length wire /\
          authenticated_client_finished before st (B.as_seq before wire) length /\
          client_finished_result (B.as_seq before st) (B.as_seq after st) (B.as_seq after res) (5 + length)))})
-    (fallback:Hs.fallback_output (phase_at after st = 0uy){
-      (B.get after res 3 == 2ul /\ B.get after res 1 == 0ul ==>
-        (match fallback with
-         | Some length -> B.live closed out /\ alert_output after st 1uy 0uy (B.as_seq closed out) length closed
-         | None -> True))})
+    (fallback:Native.fallback_call after closed st out res (phase_at after st = 0uy))
     (fallback_word:option U32.t{Native.fallback_word_matches
       (B.get after res 3 = 2ul && B.get after res 1 = 0ul) (phase_at after st = 0uy) fallback_word fallback})
     (register_ok:bool)

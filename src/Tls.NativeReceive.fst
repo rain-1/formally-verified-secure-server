@@ -47,6 +47,14 @@ let fallback_word_matches (needed plaintext:bool) (word:option U32.t)
   | Some written, None -> needed && not (Poll.valid_close_word plaintext written)
   | None, Some _ -> false
 
+noextract type fallback_call (after closed:HS.mem) (st:stb) (out:ibuf{B.length out >= 24})
+    (res:resb) (plaintext:bool) =
+  fallback:Hs.fallback_output plaintext{
+    B.get after res 3 == 2ul /\ B.get after res 1 == 0ul ==>
+    (match fallback with
+     | Some length -> B.live closed out /\ alert_output after st 1uy 0uy (B.as_seq closed out) length closed
+     | None -> True)}
+
 noextract let input_call_report_at (after:HS.mem) (res:resb{B.live after res})
     (wire_length application_capacity:nat) : GTot input_call_report = {
   wire_length;
@@ -146,11 +154,7 @@ noextract let application_receive_report
     (res:resb{B.live after res /\ application_input_result before after st wire out app res /\
       B.get after st (U32.v o_suite) == B.get before st (U32.v o_suite) /\
       result_bounds (B.as_seq after res) (B.length wire) (B.length app)})
-    (fallback:Hs.fallback_output false{
-      (B.get after res 3 == 2ul /\ B.get after res 1 == 0ul ==>
-        (match fallback with
-         | Some length -> B.live closed out /\ alert_output after st 1uy 0uy (B.as_seq closed out) length closed
-         | None -> True))})
+    (fallback:fallback_call after closed st out res false)
     (register_ok:bool)
   : GTot (result:App.input_result{Native.reported_application_input after res fallback result /\
         Snapshot.valid_receive_report live (Some result)} &
@@ -301,11 +305,7 @@ noextract let handshake_receive_report
         9 <= B.length wire /\
         reported_server_flight before after st tr chain pkey rnd wire out res
           (read_be16 (B.as_seq before wire) 3))})
-    (fallback:Hs.fallback_output (phase_at after st = 0uy){
-      (B.get after res 3 == 2ul /\ B.get after res 1 == 0ul ==>
-        (match fallback with
-         | Some length -> B.live closed out /\ alert_output after st 1uy 0uy (B.as_seq closed out) length closed
-         | None -> True))})
+    (fallback:fallback_call after closed st out res (phase_at after st = 0uy))
     (register_ok:bool)
   : GTot (result:Hs.handshake_result{
         Prefix.native_handshake_report c after st res fallback result /\ Snapshot.valid_handshake_report live (Some result)} &
@@ -512,17 +512,9 @@ let finish_receive_with_witness st out status emitted captured =
   word
 
 noextract let check_captured_fallback (call:measured_receive_call) (plaintext:bool)
-  : GTot (option (fallback:Hs.fallback_output plaintext{
-      fallback_word_matches
-        (B.get call.input.input_after call.input.input_result 3 = 2ul &&
-         B.get call.input.input_after call.input.input_result 1 = 0ul) plaintext call.close_word fallback /\
-      (B.get call.input.input_after call.input.input_result 3 == 2ul /\
-       B.get call.input.input_after call.input.input_result 1 == 0ul ==>
-        (match fallback with
-         | None -> True
-         | Some length -> B.live call.closed call.input.input_output /\
-             alert_output call.input.input_after call.input.input_state 1uy 0uy
-               (B.as_seq call.closed call.input.input_output) length call.closed))})) =
+  : GTot (option (fallback:fallback_call call.input.input_after call.closed
+      call.input.input_state call.input.input_output call.input.input_result plaintext &
+      checked:unit{fallback_word_matches (input_needs_close call.input) plaintext call.close_word fallback})) =
   match call.close_word with
-  | None -> Some None
-  | Some n -> if Poll.valid_close_word plaintext n then Some (Some (U32.v n)) else None
+  | None -> Some (| None, () |)
+  | Some n -> if Poll.valid_close_word plaintext n then Some (| Some (U32.v n), () |) else None

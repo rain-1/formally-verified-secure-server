@@ -69,11 +69,7 @@ private noextract let native_change (model:Trace.handshake_model) (#reads #write
     (before after closed:HS.mem) (st:stb) (wire:ibuf) (out:ibuf{B.length out >= 24}) (app:ibuf)
     (res:resb{application_input_result before after st wire out app res /\
       result_bounds (B.as_seq after res) (B.length wire) (B.length app)})
-    (fallback:Hs.fallback_output false{
-      (B.get after res 3 == 2ul /\ B.get after res 1 == 0ul ==>
-        (match fallback with
-         | Some length -> B.live closed out /\ alert_output after st 1uy 0uy (B.as_seq closed out) length closed
-         | None -> True))})
+    (fallback:Native.fallback_call after closed st out res false)
     (registered_ok:bool)
     (history:Trace.application_history model (B.as_seq before st) reads writes)
     (result:App.input_result{Http.reported_application_input after res fallback result})
@@ -149,11 +145,7 @@ noextract let observe_application_receive
       (input_authentication_failed before st (B.as_seq before wire) ==>
         B.get after res 3 == 1ul /\ B.get after res 2 == 0ul) /\
       result_bounds (B.as_seq after res) (B.length wire) (B.length app)})
-    (fallback:Hs.fallback_output false{
-      (B.get after res 3 == 2ul /\ B.get after res 1 == 0ul ==>
-        (match fallback with
-         | Some length -> B.live closed out /\ alert_output after st 1uy 0uy (B.as_seq closed out) length closed
-         | None -> True))})
+    (fallback:Native.fallback_call after closed st out res false)
     (fallback_word:option U32.t{Native.fallback_word_matches
       (B.get after res 3 = 2ul && B.get after res 1 = 0ul) false fallback_word fallback})
     (register_ok:bool)

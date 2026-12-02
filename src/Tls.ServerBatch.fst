@@ -495,7 +495,7 @@ noextract let check_transcript_dispatch (aes:bool) (#site:Http.http_site) (befor
   else None
 
 noextract noeq type native_observers (aes:bool) = {
-  receive: Operation.observe_certified_receive aes;
+  receive: Operation.observe_receive_call;
   seal: Operation.observe_seal_call;
   close: Operation.observe_close_call;
   http: Operation.observe_http_call;
