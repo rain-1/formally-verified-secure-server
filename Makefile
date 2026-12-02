@@ -1,5 +1,6 @@
 # Targets:
 #   make verify   verify all F* sources
+#   make verify-pqc   verify the shipped public TLS policy and hybrid byte layout
 #   make verify-shell-tls   verify Rust TLS ingress, queued writes, and startup credentials with Kani
 #   make verify-shell-dispatch   check the bounded TLS wake and writable resumption harness
 #   make verify-shell-table   check token routing in a bounded Rust connection table
@@ -82,14 +83,19 @@ CORE_INCLUDE_DIRS := _build/c csrc/hacl csrc/krml csrc/everparse
 RUST_LINK := $(RUST_LIBS) $(addprefix -C link-arg=,$(LDFLAGS))
 export PATH := $(E)/bin:$(PATH)
 
-.PHONY: verify verify-shell-tls verify-shell-dispatch verify-shell-table verify-aes-backend verify-aes-backend-deployment c native server server-static test-matrix fuzz timing ct-trace clean
-verify:
+.PHONY: verify verify-pqc verify-shell-tls verify-shell-dispatch verify-shell-table verify-aes-backend verify-aes-backend-deployment c native server server-static test-matrix fuzz timing ct-trace clean
+verify: verify-pqc
 	@mkdir -p $(CACHE)
 	@for source in $(VALE_SOURCES) $(FST_AES_MODEL) $(FST_SOURCES) $(FST_PROOFS); do \
 	  printf '%-68s' "$$source"; \
 	  if out=$$($(FSTAR) $(FSTFLAGS) "$$source" 2>&1); then echo ok; \
 	  else echo FAILED; printf '%s\n' "$$out"; exit 1; fi; \
 	done
+
+verify-pqc:
+	mkdir -p _build/pqc
+	python3 tools/pqc-config-proof.py deploy/haproxy-pqc.cfg > _build/pqc/Tls.PqcConfig.fst
+	$(FSTAR) --include src --include _build/pqc src/Tls.PqcEdge.fst src/Tls.PqcHybrid.fst _build/pqc/Tls.PqcConfig.fst
 
 verify-shell-tls:
 	mkdir -p _build/kani/input _build/kani/output _build/kani/staging _build/kani/retirement _build/kani/events _build/kani/socket-read _build/kani/credential _build/kani/credential-abi _build/kani/drive-actions _build/kani/action-seal

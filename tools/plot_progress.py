@@ -14,6 +14,7 @@ from matplotlib.lines import Line2D
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PQC_PROFILE = "deploy/haproxy-pqc.cfg"
 PROGRESS = re.compile(r"\b\d{1,3}(?:\.\d+)?%\**\s+\((\d+)/(\d+) (?:milestones|modules|tests)\)")
 STATUS_STYLES = {
     "🔴": ("Started", "#b32635", "o"),
@@ -24,6 +25,7 @@ STATUS_STYLES = {
 INK = "#192c27"
 MUTED = "#516760"
 PAPER = "#fcfdfb"
+PQC_COLOR = "#79500e"
 
 
 def git(*args):
@@ -81,7 +83,8 @@ def history(*, committed_only=False):
         changed = git("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", commit).splitlines()
         if changed == ["docs/progress.png"]:
             continue
-        if "README.md" in git("ls-tree", "--name-only", commit, "--", "README.md").splitlines():
+        files = git("ls-tree", "--name-only", commit, "--", "README.md", PQC_PROFILE).splitlines()
+        if "README.md" in files:
             rows = progress(git("show", f"{commit}:README.md"))
         else:
             rows = {}
@@ -94,14 +97,15 @@ def history(*, committed_only=False):
                 rows[label] = credited
             else:
                 del carried[label]
-        snapshots.append((revision, rows))
+        snapshots.append((revision, rows, PQC_PROFILE in files))
 
-    first_recorded = next((i for i, (_, rows) in enumerate(snapshots) if rows), len(snapshots))
+    first_recorded = next((i for i, (_, rows, _) in enumerate(snapshots) if rows), len(snapshots))
     snapshots = snapshots[first_recorded:]
     if not committed_only:
         working_tree = progress(current_readme)
-        if not snapshots or working_tree != snapshots[-1][1]:
-            snapshots.append(("Working tree", working_tree))
+        working_pqc = (ROOT / PQC_PROFILE).is_file()
+        if not snapshots or (working_tree, working_pqc) != snapshots[-1][1:]:
+            snapshots.append(("Working tree", working_tree, working_pqc))
     return snapshots
 
 
@@ -110,7 +114,7 @@ def draw(snapshots, output):
         raise SystemExit("No formalization progress rows in README.md")
     latest = snapshots[-1][1]
     baseline = dict.fromkeys(latest, (0, "", "🔴"))
-    revisions, rows = zip(("0% baseline", baseline), *snapshots)
+    revisions, rows, pqc_profiles = zip(("0% baseline", baseline, False), *snapshots)
 
     figure, axis = plt.subplots(figsize=(11.3, 5.9), facecolor=PAPER)
     figure.subplots_adjust(left=0.085, right=0.680, bottom=0.20, top=0.73)
@@ -131,6 +135,16 @@ def draw(snapshots, output):
     axis.axhline(100, color="#9ba7ad", linestyle=(0, (3, 3)), linewidth=0.9)
     for percent in (0, 25, 50, 75):
         axis.axhline(percent, color="#dde3e7", linewidth=0.8)
+
+    if any(pqc_profiles):
+        milestone = pqc_profiles.index(True)
+        axis.axvline(milestone, color=PQC_COLOR, linestyle=(0, (3, 4)), alpha=0.5, zorder=1)
+        axis.annotate(
+            "Post-quantum TLS support", xy=(milestone, 1.0), xycoords=axis.get_xaxis_transform(),
+            xytext=(-14, 13), textcoords="offset points", ha="right", va="bottom",
+            fontsize=10, weight="bold", color=PQC_COLOR,
+            arrowprops={"arrowstyle": "->", "color": PQC_COLOR, "linewidth": 1.2},
+        )
 
     for label in latest:
         for i, (revision, snapshot) in enumerate(zip(revisions, rows)):
