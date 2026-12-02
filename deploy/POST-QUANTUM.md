@@ -9,7 +9,7 @@ This profile puts HAProxy on public TCP port 443 and moves the existing server t
 
 The hybrid protects the public key exchange. Authentication depends on the public certificate chain, and the same-host origin hop still uses X25519 and P-256. The hybrid profile is for general TLS deployments. CNSA 2.0 for National Security Systems has separate algorithm and product requirements. [CNSA 2.0 TLS profile draft](https://datatracker.ietf.org/doc/draft-becker-cnsa2-tls-profile/)
 
-`make verify-pqc` checks the exact checked-in HAProxy profile and the RFC hybrid byte layout. Apply and test the runtime configuration separately. [Proof scope](../docs/PROOFS.md#post-quantum-tls-edge)
+`make verify-pqc` checks the exact checked-in HAProxy profile, the matching systemd origin drop-in, and the RFC hybrid byte layout. Apply and test the runtime configuration separately. [Proof scope](../docs/PROOFS.md#post-quantum-tls-edge)
 
 ## Cutover and verification
 

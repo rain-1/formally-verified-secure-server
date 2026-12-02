@@ -94,7 +94,7 @@ verify: verify-pqc
 
 verify-pqc:
 	mkdir -p _build/pqc
-	python3 tools/pqc-config-proof.py deploy/haproxy-pqc.cfg > _build/pqc/Tls.PqcConfig.fst
+	python3 tools/pqc-config-proof.py deploy/haproxy-pqc.cfg deploy/pqc-origin.conf > _build/pqc/Tls.PqcConfig.fst
 	$(FSTAR) --include src --include _build/pqc src/Tls.PqcEdge.fst src/Tls.PqcHybrid.fst _build/pqc/Tls.PqcConfig.fst
 
 verify-shell-tls:

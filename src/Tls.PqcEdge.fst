@@ -10,6 +10,10 @@ type profile = {
   cache_size: string;
 }
 
+let loopback_host = "127.0.0.1"
+let origin_port = "8443"
+let origin_endpoint = loopback_host ^ ":" ^ origin_port
+
 let profile_tokens (p:profile) : list (list string) =
     [["global"];
      ["log"; "stdout"; "format"; "raw"; "local0"];
@@ -33,7 +37,7 @@ let profile_tokens (p:profile) : list (list string) =
      ["log-format"; "\"%ci:%cp"; "%ft"; "%b/%s"; "%B"; "%ts"; "tls=%[ssl_fc_protocol]"; "group=%[ssl_fc_curve]\""];
      ["default_backend"; "local_origin"];
      ["backend"; "local_origin"];
-     ["server"; "origin"; "127.0.0.1:8443"; "ssl";
+     ["server"; "origin"; origin_endpoint; "ssl";
        "ssl-min-ver"; "TLSv1.3"; "ssl-max-ver"; "TLSv1.3"; "curves"; "X25519";
        "ciphersuites"; "TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256";
        "verify"; "required"; "ca-file"; "/etc/secure-web-server/origin-ca.pem";
@@ -49,6 +53,34 @@ let expected_profile : profile = {
 
 let read_profile (lines:list (list string)) : option profile =
   if lines = profile_tokens expected_profile then Some expected_profile else None
+
+let origin_drop_in_tokens : list (list string) =
+  [["[Service]"];
+   ["ExecStart="];
+   ["ExecStart=/usr/local/bin/server-static"; "--root"; "/srv/www";
+     "--port"; origin_port; "--bind"; loopback_host;
+     "--tls-chain"; "/etc/secure-web-server/chain.bin";
+     "--tls-key"; "/etc/secure-web-server/key.bin";
+     "--uid"; "65534"; "--gid"; "65534"];
+   ["CapabilityBoundingSet=~CAP_NET_BIND_SERVICE"];
+   ["AmbientCapabilities=~CAP_NET_BIND_SERVICE"]]
+
+let backend_address (edge:list (list string)) : option string =
+  match read_profile edge with
+  | None -> None
+  | Some _ -> Some origin_endpoint
+
+let origin_tls_address (drop_in:list (list string)) : option string =
+  if drop_in = origin_drop_in_tokens then Some origin_endpoint else None
+
+(* The sole backend and the replacement TLS command specify the same loopback
+   address. Systemd applies the reset before installing the new command. *)
+let origin_matches_backend (edge drop_in:list (list string))
+    (edge_loaded:(proof:unit{read_profile edge == Some expected_profile}))
+    (origin_loaded:(proof:unit{drop_in == origin_drop_in_tokens}))
+  : Lemma (backend_address edge == origin_tls_address drop_in /\
+           origin_tls_address drop_in == Some "127.0.0.1:8443") =
+  assert_norm (origin_endpoint == "127.0.0.1:8443")
 
 type exchange =
   | Full of string
