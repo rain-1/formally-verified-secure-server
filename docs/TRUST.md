@@ -26,7 +26,6 @@ A proof is a statement about a model. These are the things the guarantees depend
 
 **Environment**
 - Linux kernel, glibc, hardware, `pf`, `sshd`, certificate issuance/renewal (ACME is out of scope; restart the server to reload certs).
-- The optional [post-quantum deployment](../deploy/POST-QUANTUM.md) trusts HAProxy and OpenSSL with the public certificate key, TLS termination, and the plaintext stream. The repository's proofs apply to the native origin. The loopback TLS hop uses classical X25519 and ECDSA P-256 with certificate validation and a fixed origin name at HAProxy.
 
 **Defense in depth (not proofs, but limits the damage of a bug in any of the above)**
 - After startup the process is confined with `no_new_privs`, Landlock (covered filesystem operations and, on supported kernels, new TCP binds and connects),

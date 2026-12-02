@@ -110,15 +110,9 @@ F* replays the checked polls for one server connection to construct its security
 
 The poll certificate identifies the exact prior reactor history and native reports. A saved projection can process just the appended notification and wake, producing the same checkpoint and events as full replay. The server schedule appends each certified contribution in dispatch order. Filtering the shared log by server run ID recovers that run's full projection, including after its socket leaves the live table. A stale token contributes no event. Successful admission and the modeled idle and shutdown notifications use the same accumulator. [Poll certificate](../src/Tls.PollEpoch.fst) · [Incremental projection](../src/Tls.SecurityProjection.fst) · [Server schedule](../src/Tls.SecuritySchedule.fst)
 
-## Post-quantum TLS edge
+## Hybrid TLS layout model
 
-`make verify-pqc` runs F* and Z3 on the checked-in edge and origin profiles and the RFC 10024 layout model. The target also runs as part of `make verify`.
-
-- **Public negotiation policy.** A small Python adapter passes the actual configuration tokens to F*. F* checks the complete dedicated profile, including its sole TLS listener and the same-host backend with certificate and hostname verification. Under the profile model, a candidate public exchange is permitted exactly when it is a full TLS 1.3 handshake using `X25519MLKEM768`. The model excludes classical-only groups, resumption, and early data. [Policy theorem](../src/Tls.PqcEdge.fst) · [Config adapter](../tools/pqc-config-proof.py) · [Shipped profile](../deploy/haproxy-pqc.cfg)
-- **Origin listener.** F* checks that the systemd drop-in resets `ExecStart`, supplies both TLS credential paths, and binds the replacement command to HAProxy's sole backend address, `127.0.0.1:8443`. This check assumes systemd applies the drop-in and the server honors its command-line options. [Origin theorem](../src/Tls.PqcEdge.fst) · [Systemd drop-in](../deploy/pqc-origin.conf)
-- **Hybrid layout.** For arbitrary fixed-length component inputs, F* proves that the 1,216-byte client share, 1,120-byte server share, and 64-byte combined secret each contain the exact ML-KEM component followed by the exact X25519 component. The layout model assumes the primitives supply their respective outputs. [Layout proofs](../src/Tls.PqcHybrid.fst) · [RFC 10024 §4](https://www.rfc-editor.org/rfc/rfc10024.html#section-4)
-
-The config proof trusts the adapter's tokenization and HAProxy and OpenSSL to apply the modeled settings. The layout proof covers byte boundaries and order. Verification of the third-party TLS implementation, the cryptographic security of ML-KEM, and the behavior of a live deployment require separate evidence. [Trust boundary](TRUST.md) · [Live interoperability check](../test/pqc-edge.sh)
+`make verify-pqc` checks the standalone RFC 10024 layout model with F* and Z3. For arbitrary fixed-length inputs, the model proves that the 1,216-byte client share, 1,120-byte server share, and 64-byte combined secret contain the exact ML-KEM component followed by the exact X25519 component. The production handshake currently uses the classical X25519 model. Native hybrid negotiation, the ML-KEM binding, and the connection to the existing key schedule and Finished proofs are open. [Layout proofs](../src/Tls.PqcHybrid.fst) · [RFC 10024 §4](https://www.rfc-editor.org/rfc/rfc10024.html#section-4)
 
 ## Rust socket reads
 
