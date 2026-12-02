@@ -2,6 +2,7 @@ module Tls.NativeReceive
 
 module App = Tls.ApplicationDriver
 module B = LowStar.Buffer
+module Conn = Tls.Conn
 module Driver = Tls.DriverProgress
 module Events = Tls.ConnectionLifetime
 module Hs = Tls.HandshakeDriver
@@ -16,6 +17,7 @@ module Snapshot = Tls.ReactorSnapshot
 module Streams = Tls.ApplicationBytes
 module U8 = FStar.UInt8
 module U32 = FStar.UInt32
+open FStar.HyperStack.ST
 open Tls.Util
 open Tls.State
 open Tls.Conn
@@ -374,3 +376,153 @@ let protected_snapshot_has_available_backend (#now:nat) (#c:Reactor.state)
   match prior with
   | Reactor.HandshakeHistory trace _ -> Hs.reachable_handshake_has_no_http_work trace
   | Reactor.ApplicationHistory trace _ -> App.reachable_application_driver trace
+
+private noextract let input_postcondition (before after:HS.mem) (st:stb) (tr:trb)
+    (chain:ibuf{B.length chain <= 12000}) (key:ibuf{B.length key == 32}) (rnd:ibuf{B.length rnd == 96})
+    (wire:ibuf) (out:ibuf{B.length out == 20480}) (app:ibuf) (res:resb) : prop =
+  result_bounds (B.as_seq after res) (B.length wire) (B.length app) /\
+  handshake_input_result before after st (B.as_seq before wire) res /\
+  (input_authentication_failed before st (B.as_seq before wire) ==>
+    B.get after res 3 == 1ul /\ B.get after res 2 == 0ul) /\
+  (let phase = phase_at before st in
+   ((phase == 0uy \/ phase == 1uy) ==> Prefix.handshake_cipher_preserved before after st res) /\
+   ((phase == 1uy \/ phase == 2uy) ==> B.get after st (U32.v o_suite) ==
+     B.get before st (U32.v o_suite)) /\
+   ((phase == 1uy /\ compatibility_ccs_record (B.as_seq before wire)) ==>
+     B.as_seq after st == B.as_seq before st) /\
+   ((phase == 0uy /\ B.get after res 3 == 0ul /\ B.get after res 0 <> 0ul) ==>
+     9 <= B.length wire /\
+     reported_server_flight before after st tr chain key
+       rnd wire out res (read_be16 (B.as_seq before wire) 3)) /\
+   ((phase == 1uy /\ phase_at after st <> 1uy) ==>
+     (let wire = B.as_seq before wire in
+      5 <= S.length wire /\ S.index wire 0 == 23uy /\
+      (let length = read_be16 wire 3 in
+       length <= 16640 /\ 5 + length <= S.length wire /\
+       authenticated_client_finished before st wire length /\
+       client_finished_result (B.as_seq before st) (B.as_seq after st)
+         (B.as_seq after res) (5 + length)))) /\
+   (phase == 2uy ==> application_input_result before after st
+     wire out app res))
+
+noextract noeq type measured_input_call = {
+  input_before: HS.mem;
+  input_after: HS.mem;
+  input_state: st:stb{B.live input_before st /\ B.live input_after st};
+  input_transcript: tr:trb{B.live input_after tr};
+  input_chain: chain:ibuf{B.live input_before chain /\ B.length chain <= 12000};
+  input_key: key:ibuf{B.live input_before key /\ B.length key == 32};
+  input_entropy: rnd:ibuf{B.live input_before rnd /\ B.length rnd == 96};
+  input_wire: wire:ibuf{B.live input_before wire};
+  input_output: out:ibuf{B.live input_after out /\ B.length out == 20480};
+  input_application: app:ibuf{B.live input_after app};
+  input_result: res:resb{B.live input_after res};
+  input_checked: proof:unit{input_postcondition input_before input_after input_state input_transcript
+    input_chain input_key input_entropy input_wire input_output input_application input_result};
+}
+
+noextract let measured_input_report (call:measured_input_call) : GTot input_call_report =
+  input_call_report_at call.input_after call.input_result (B.length call.input_wire) (B.length call.input_application)
+
+noextract let input_needs_close (call:measured_input_call) : GTot bool =
+  B.get call.input_after call.input_result 3 = 2ul && B.get call.input_after call.input_result 1 = 0ul
+
+noextract noeq type measured_receive_call = {
+  input: measured_input_call;
+  closed: HS.mem;
+  close_word: word:option U32.t{
+    match word with
+    | None -> not (input_needs_close input) /\ closed == input.input_after
+    | Some n -> input_needs_close input /\ U32.v n <= 24 /\ B.live closed input.input_output /\
+        alert_output input.input_after input.input_state 1uy 0uy
+          (B.as_seq closed input.input_output) (U32.v n) closed};
+}
+
+private let input_writes (st:stb) (tr:trb) (out app:ibuf) (res:resb) : B.loc =
+  B.loc_union (B.loc_union (B.loc_buffer st) (B.loc_buffer tr))
+    (B.loc_union (B.loc_union (B.loc_buffer app) (B.loc_buffer out)) (B.loc_buffer res))
+
+private noextract let captures_input (call:measured_input_call) (before after:HS.mem)
+    (st:stb) (tr:trb) (chain key rnd wire out app:ibuf) (res:resb) : prop =
+  call.input_before == before /\ call.input_after == after /\ call.input_state == st /\
+  call.input_transcript == tr /\ call.input_chain == chain /\ call.input_key == key /\
+  call.input_entropy == rnd /\ call.input_wire == wire /\ call.input_output == out /\
+  call.input_application == app /\ call.input_result == res
+
+(* The input witness reads the exact four words produced by the native
+   call, before a fallback close can update the TLS state or output. *)
+noextract
+val input_with_witness :
+     st:stb -> tr:trb -> chain:ibuf -> clen:U32.t{U32.v clen == B.length chain /\ U32.v clen <= 12000}
+  -> key:ibuf{B.length key == 32} -> rnd:ibuf{B.length rnd == 96}
+  -> wire:ibuf -> wire_len:U32.t{U32.v wire_len == B.length wire}
+  -> out:ibuf{B.length out == 20480} -> app:ibuf -> app_cap:U32.t{U32.v app_cap == B.length app} -> res:resb
+  -> Stack unit
+    (requires fun h -> input_buffers h st tr chain key rnd wire out app res)
+    (ensures fun before _ after -> B.modifies (input_writes st tr out app res) before after /\
+      (exists (call:measured_input_call). captures_input call before after st tr chain key rnd wire out app res))
+
+let input_with_witness st tr chain clen key rnd wire wire_len out app app_cap res =
+  let before = get () in
+  Conn.input st tr chain clen key rnd wire wire_len out app app_cap res;
+  let after = get () in
+  let capture () : Lemma
+    (exists (call:measured_input_call). captures_input call before after st tr chain key rnd wire out app res) =
+    let phase = phase_at before st in
+    if (phase = 0uy || phase = 1uy) && B.get after res 0 = 0ul then
+      assert (incomplete_record (B.as_seq before wire));
+    let call : measured_input_call = {
+      input_before = before; input_after = after; input_state = st; input_transcript = tr;
+      input_chain = chain; input_key = key; input_entropy = rnd; input_wire = wire;
+      input_output = out; input_application = app; input_result = res; input_checked = ()} in
+    FStar.Classical.exists_intro
+      (fun c -> captures_input c before after st tr chain key rnd wire out app res) call in
+  capture ()
+
+(* The Rust driver commits the pending input before closing. The saved
+   result words and TLS state still identify the native call across that step. *)
+noextract
+val finish_receive_with_witness : st:stb -> out:ibuf{B.length out == 20480} -> status:U32.t -> emitted:U32.t
+  -> captured:FStar.Ghost.erased measured_input_call
+  -> Stack (option U32.t)
+    (requires fun h ->
+      let input = FStar.Ghost.reveal captured in
+      input.input_state == st /\ input.input_output == out /\
+      B.live h st /\ B.live h out /\ B.disjoint st out /\
+      B.as_seq h st == B.as_seq input.input_after st /\
+      status == B.get input.input_after input.input_result 3 /\
+      emitted == B.get input.input_after input.input_result 1)
+    (ensures fun before word after ->
+      B.modifies (B.loc_union (B.loc_buffer out) (B.loc_buffer st)) before after /\
+      (exists (call:measured_receive_call). call.input == FStar.Ghost.reveal captured /\
+        call.close_word == word /\ (Some? word ==> call.closed == after)))
+
+let finish_receive_with_witness st out status emitted captured =
+  let word = if status = 2ul && emitted = 0ul then Some (Conn.close_notify st out) else None in
+  let after = get () in
+  let capture () : Lemma
+    (exists (call:measured_receive_call). call.input == FStar.Ghost.reveal captured /\
+      call.close_word == word /\ (Some? word ==> call.closed == after)) =
+    let input = FStar.Ghost.reveal captured in
+    let closed = if Some? word then after else input.input_after in
+    let call : measured_receive_call = {input; closed; close_word = word} in
+    FStar.Classical.exists_intro
+      (fun c -> c.input == input /\ c.close_word == word /\ (Some? word ==> c.closed == after)) call in
+  capture ();
+  word
+
+noextract let check_captured_fallback (call:measured_receive_call) (plaintext:bool)
+  : GTot (option (fallback:Hs.fallback_output plaintext{
+      fallback_word_matches
+        (B.get call.input.input_after call.input.input_result 3 = 2ul &&
+         B.get call.input.input_after call.input.input_result 1 = 0ul) plaintext call.close_word fallback /\
+      (B.get call.input.input_after call.input.input_result 3 == 2ul /\
+       B.get call.input.input_after call.input.input_result 1 == 0ul ==>
+        (match fallback with
+         | None -> True
+         | Some length -> B.live call.closed call.input.input_output /\
+             alert_output call.input.input_after call.input.input_state 1uy 0uy
+               (B.as_seq call.closed call.input.input_output) length call.closed))})) =
+  match call.close_word with
+  | None -> Some None
+  | Some n -> if Poll.valid_close_word plaintext n then Some (Some (U32.v n)) else None
