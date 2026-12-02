@@ -146,15 +146,28 @@ noextract let rec check_ready_rows (aes:bool) (before:Loop.loop_state aes)
                    consumed = List.append used tail.consumed; pending = tail.pending;
                    failed = tail.failed; after = tail.after})
 
-noextract noeq type completed_run (aes:bool) (site:Http.http_site) = {
+noextract noeq type completed_run (aes:bool) (site:Http.http_site) (input:list server_callback) = {
   success: bool;
   shutdown_at: U128.t;
   final: (state:Loop.loop_state aes{state.present == []});
+  before_shutdown: list server_callback;
+  dropped: (rows:list Loop.shutdown_callback{
+    input == List.append before_shutdown (Shutdown success shutdown_at :: List.map Dropped rows)});
 }
+
+private noextract let prepend_callbacks (#aes:bool) (#site:Http.http_site) (#suffix:list server_callback)
+    (prefix:list server_callback) (checked:option (completed_run aes site suffix))
+  : GTot (option (completed_run aes site (List.append prefix suffix))) =
+  match checked with
+  | None -> None
+  | Some run ->
+      List.append_assoc prefix run.before_shutdown (Shutdown run.success run.shutdown_at :: List.map Dropped run.dropped);
+      Some {success = run.success; shutdown_at = run.shutdown_at; final = run.final;
+        before_shutdown = List.append prefix run.before_shutdown; dropped = run.dropped}
 
 private noextract let check_shutdown (aes:bool) (#site:Http.http_site) (expected:bool)
     (before:Loop.loop_state aes) (earliest:nat) (input:list server_callback)
-  : GTot (option (completed_run aes site)) =
+  : GTot (option (completed_run aes site input)) =
   match input with
   | Shutdown success raw :: drops ->
       if success <> expected then None
@@ -167,13 +180,16 @@ private noextract let check_shutdown (aes:bool) (#site:Http.http_site) (expected
            | Some at ->
                (match Loop.apply_shutdown_callbacks aes before at rows with
                 | None -> None
-                | Some final -> Some {success; shutdown_at = raw; final}))
+                | Some final ->
+                    List.append_l_nil (List.map Dropped rows);
+                    Some {success; shutdown_at = raw; final; before_shutdown = []; dropped = rows}))
   | _ -> None
 
 private noextract let check_timer (aes:bool) (#site:Http.http_site)
     (before:Batch.iteration_state aes site) (current:Loop.loop_state aes) (input:list server_callback)
-  : GTot (option (after:Batch.iteration_state aes site & pending:list server_callback{
-      List.length pending <= List.length input})) =
+  : GTot (option (after:Batch.iteration_state aes site & consumed:list server_callback &
+      pending:list server_callback{input == List.append consumed pending /\
+        List.length pending <= List.length input})) =
   match input with
   | Timer raw :: rest ->
       (match Batch.check_clock_sample aes current before.checked_at raw with
@@ -185,42 +201,47 @@ private noextract let check_timer (aes:bool) (#site:Http.http_site)
               | None -> None
               | Some after ->
                   assert (List.length pending <= List.length rest);
-                  Some (| Batch.advance_timer before after at, pending |))
-           else Some (| Batch.advance_timer before current at, rest |))
+                  Some (| Batch.advance_timer before after at, Timer raw :: List.map Idle rows, pending |))
+           else Some (| Batch.advance_timer before current at, [Timer raw], rest |))
   | _ -> None
 
 private noextract let rec check_started (aes:bool) (#site:Http.http_site)
     (before:Batch.iteration_state aes site) (input:list server_callback)
     (native:Batch.native_observers aes{native.http.site == site})
-  : GTot (option (completed_run aes site)) (decreases (List.length input)) =
+  : GTot (option (completed_run aes site input)) (decreases (List.length input)) =
   match input with
   | Wait Batch.StopRequested :: rest ->
-      check_shutdown aes true before.current before.checked_at rest
+      prepend_callbacks [Wait Batch.StopRequested] (check_shutdown aes true before.current before.checked_at rest)
   | Wait Batch.WaitFailed :: rest ->
-      check_shutdown aes false before.current before.checked_at rest
+      prepend_callbacks [Wait Batch.WaitFailed] (check_shutdown aes false before.current before.checked_at rest)
   | Wait (Batch.WaitReady storage count) :: rest ->
+      let notice = Wait (Batch.WaitReady storage count) in
       (match Events.checked_epoll_batch storage count with
-       | None -> check_shutdown aes false before.current before.checked_at rest
+       | None -> prepend_callbacks [notice] (check_shutdown aes false before.current before.checked_at rest)
        | Some ready ->
            (match check_ready_rows aes before.current (Seq.seq_to_list ready) rest native with
             | None -> None
             | Some batch ->
-                if batch.failed then check_shutdown aes false batch.after before.checked_at batch.pending
+                if batch.failed then
+                  prepend_callbacks (notice :: batch.consumed)
+                    (check_shutdown aes false batch.after before.checked_at batch.pending)
                 else
                   (match check_timer aes before batch.after batch.pending with
                    | None -> None
-                   | Some (| after, pending |) ->
+                   | Some (| after, timer_rows, pending |) ->
                        assert (List.length pending <= List.length rest);
-                       check_started aes after pending native)))
+                       List.append_assoc batch.consumed timer_rows pending;
+                       prepend_callbacks (notice :: List.append batch.consumed timer_rows)
+                         (check_started aes after pending native))))
   | _ -> None
 
 (* Only a complete TLS run is accepted. The startup observation supplies
    the same site and cipher capability used by replay through shutdown. *)
 noextract let check_run (aes:bool) (input:list server_callback) (native:Batch.native_observers aes)
-  : GTot (option (completed_run aes native.http.site)) =
+  : GTot (option (completed_run aes native.http.site input)) =
   match input with
   | Started site tls_aes at :: rest ->
       if tls_aes = Some aes && site = native.http.site then
-        check_started aes (Batch.start_iterations aes site at) rest native
+        prepend_callbacks [Started site tls_aes at] (check_started aes (Batch.start_iterations aes site at) rest native)
       else None
   | _ -> None
