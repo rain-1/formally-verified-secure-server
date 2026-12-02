@@ -26,6 +26,7 @@
 
 **Not to expect**
 - A protocol security theorem for TLS. The F\* proofs connect the emitted server flight to the stored transcript and keys. Aristotle checked the generated C transition through client Finished and the CertificateVerify DER encoding and assembly under explicit external contracts. Interoperability and negative tests exercise the full handshake. [Client Finished evidence](evidence/aristotle-client-finished.md) · [CertificateVerify evidence](evidence/aristotle-certverify-der.md)
+- General-purpose PKIX certificate validation. The modeled peer authorizes an ordered P-256 path under exact DER issuer-name matching, checked validity and signing constraints, and a DNS or IP subject alternative name. The model assumes caller-provisioned anchors and authenticated revocation verdicts. General distinguished-name matching and revocation-data verification remain open. [Certificate path proofs](PROOFS.md#tls-13-srctlsfst)
 - Protection against DoS (slowloris is mitigated by timeouts/limits; floods are for `pf`/the network).
 - Side-channel freedom for the whole server across CPUs, cache conditions, and compiler builds.
 - A proof that the compiled C and Rust match their source semantics (see §4).
@@ -109,5 +110,7 @@ Choose an available logical CPU on an otherwise idle machine. The timing target 
 The early-exit control crossed the screening threshold of `|t| = 5` in both builds. The largest measured `|t|` among the crypto experiments was 2.070.
 
 With the same GCC, Clang, and Valgrind versions, both opening traces reported eight conditional contexts for authentication decisions and six for the inner content-type scan. Each suite scanned 1, 17, and 129 decrypted bytes for the unpadded, padded, and all-zero fixtures respectively, with the same wire length in all three cases. Both builds passed the CertificateVerify trace with the signature and status declassified at the signer boundary. `make ct-trace` prints the reviewed contexts and event counts, keeps the full diagnostics in `_build/ct-trace.xml`, and fails if it sees a diagnostic outside those specific source statements. Both builds detected the tainted control branch and reported zero unexpected contexts.
+
+The native archive built with Clang 19.1.7 at `-O3` also passed `make ct-trace CC=clang OPT=-O3` on the same CPU with Valgrind 3.24.0. The trace detected the control, reproduced the eight authentication contexts and six content-type scan contexts, and reported zero unexpected contexts.
 
 Open coverage includes other CPU models and compiler flags, transient execution, shared-core contention, and power or frequency leakage. The timing results cover the specified fixtures on one CPU model. [Frequency-dependent timing](https://www.hertzbleed.com/hertzbleed.pdf)

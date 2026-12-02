@@ -1,0 +1,150 @@
+use std::collections::HashMap;
+use std::io;
+
+use crate::connection::{
+    dispatch_observed_socket, Connection, ConnectionSocket, SocketPollObservation, TlsIteration,
+};
+use crate::connection_events::{
+    admit_ready, clock_now, poll_event_prefix, run_poll_batch, shutdown_live, sweep_due,
+    sweep_idle, AcceptedSocket, AdmissionObservation, ClockTime, IdleObservation, Interest,
+    PollTarget, ShutdownObservation, MAX_CONNECTIONS, POLL_BATCH_CAP,
+};
+use crate::core::{Credentials, MAX_PLAINTEXT};
+use crate::site::Site;
+
+pub trait ServerIo {
+    type Socket: ConnectionSocket;
+    type Event;
+
+    fn stopping(&self) -> bool;
+    fn wait(&self, storage: &mut [Self::Event; POLL_BATCH_CAP]) -> io::Result<usize>;
+    fn notice(event: &Self::Event) -> (u64, u32);
+    fn accept(&self) -> io::Result<AcceptedSocket<Self::Socket>>;
+    fn register(&self, socket: &Self::Socket, id: u64, interest: Interest) -> io::Result<()>;
+    fn modify(&self, socket: &Self::Socket, id: u64, interest: Interest) -> io::Result<()>;
+
+    fn now(&self) -> ClockTime {
+        clock_now()
+    }
+}
+
+#[derive(Debug)]
+#[allow(dead_code)] // The verification caller inspects the full run.
+pub enum ServerObservation<'a, E> {
+    Started {
+        entries: &'a [u32],
+        blob: &'a [u8],
+        tls_aes: Option<bool>,
+        sampled_at: ClockTime,
+    },
+    StopRequested,
+    WaitFailed(&'a io::Error),
+    WaitReady {
+        storage: &'a [E; POLL_BATCH_CAP],
+        count: usize,
+    },
+    Admission(AdmissionObservation<Option<TlsIteration<'a>>>),
+    Socket(SocketPollObservation<'a>),
+    Timer(ClockTime),
+    Idle(IdleObservation),
+    Shutdown {
+        success: bool,
+        sampled_at: ClockTime,
+    },
+    Dropped(ShutdownObservation),
+}
+
+pub struct ServerLoop<'cred, S> {
+    live: HashMap<u64, Box<Connection<'cred, S>>>,
+}
+
+impl<'cred, S: ConnectionSocket> ServerLoop<'cred, S> {
+    pub fn new() -> Self {
+        Self {
+            live: HashMap::with_capacity(MAX_CONNECTIONS),
+        }
+    }
+
+    pub fn run<I: ServerIo<Socket = S>>(
+        mut self,
+        io: &I,
+        site: &Site,
+        credentials: Option<&'cred Credentials>,
+        storage: &mut [I::Event; POLL_BATCH_CAP],
+        scratch: &mut [u8; MAX_PLAINTEXT],
+        mut observe: impl FnMut(ServerObservation<'_, I::Event>),
+    ) -> io::Result<()> {
+        let mut next = 1;
+        let mut swept = io.now();
+        let (entries, blob) = site.as_parts();
+        observe(ServerObservation::Started {
+            entries,
+            blob,
+            tls_aes: credentials.map(Credentials::aes_ok),
+            sampled_at: swept,
+        });
+        let result = (|| {
+            while !io.stopping() {
+                let count = match io.wait(storage) {
+                    Ok(count) => count,
+                    Err(error) => {
+                        observe(ServerObservation::WaitFailed(&error));
+                        return Err(error);
+                    }
+                };
+                observe(ServerObservation::WaitReady { storage, count });
+                let ready = poll_event_prefix(storage, count).ok_or(io::ErrorKind::InvalidData)?;
+                run_poll_batch(ready.iter().map(I::notice), |target| match target {
+                    PollTarget::Listener => admit_ready(
+                        &mut self.live,
+                        &mut next,
+                        || io.accept(),
+                        |socket, id, interest| io.register(socket, id, interest),
+                        |socket| Box::new(Connection::new(socket, credentials)),
+                        |report| {
+                            observe(ServerObservation::Admission(
+                                report.map(|connection| connection.tls_boundary(site)),
+                            ));
+                        },
+                    ),
+                    PollTarget::Connection { id, mask } => {
+                        dispatch_observed_socket(
+                            &mut self.live,
+                            id,
+                            mask,
+                            site,
+                            scratch,
+                            |socket, interest| io.modify(socket, id, interest),
+                            |report| observe(ServerObservation::Socket(report)),
+                        );
+                        Ok(())
+                    }
+                })?;
+                let now = io.now();
+                observe(ServerObservation::Timer(now));
+                if sweep_due(now, swept) {
+                    swept = now;
+                    sweep_idle(
+                        &mut self.live,
+                        now,
+                        |conn| conn.activity(),
+                        |report| {
+                            observe(ServerObservation::Idle(report));
+                        },
+                    );
+                }
+            }
+            observe(ServerObservation::StopRequested);
+            Ok(())
+        })();
+        let sampled_at = io.now();
+        observe(ServerObservation::Shutdown {
+            success: result.is_ok(),
+            sampled_at,
+        });
+        shutdown_live(&mut self.live, sampled_at, |report| {
+            observe(ServerObservation::Dropped(report));
+        });
+        result
+    }
+}

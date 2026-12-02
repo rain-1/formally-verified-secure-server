@@ -1,0 +1,125 @@
+module Tls.ResponseEpoch
+
+module App = Tls.ApplicationDriver
+module B = LowStar.Buffer
+module Chunks = Tls.ResponseChunk
+module Driver = Tls.DriverProgress
+module Epoch = Tls.ConnectionEpoch
+module Gate = Tls.ReceiveGateEpoch
+module HS = FStar.HyperStack
+module Hs = Tls.HandshakeDriver
+module Http = Tls.HttpTrace
+module Poll = Tls.ReactorPoll
+module Reactor = Tls.Reactor
+module S = FStar.Seq
+module Snapshot = Tls.ReactorSnapshot
+module Streams = Tls.ApplicationBytes
+module Trace = Tls.Trace
+module U32 = FStar.UInt32
+module Wake = Tls.WakeEpoch
+open Tls.State
+open Tls.Util
+
+#set-options "--fuel 2 --ifuel 1 --split_queries always --z3rlimit 400"
+
+(* Keep the exact parse witness alive while advancing the server sequence
+   and queuing the ciphertext from that same response chunk. *)
+noextract let observe_response_seal
+    (aes:bool) (#now:nat) (#c:App.connection{c.socket.position == Hs.Driving /\
+       App.action c == Driver.Respond /\ 0 < c.socket.drive.response_remaining})
+    (#trace:App.history now c) (prior:Streams.observed_history now c trace) (at:nat{now <= at})
+    (reply:App.reply{c.active_reply == Some reply /\ c.socket.drive.response_remaining <= reply.length})
+    (content:Http.response_content reply) (witness:Http.active_response prior reply content)
+    (live:Snapshot.iteration{Snapshot.agrees (Reactor.ApplicationHistory trace prior) live})
+    (selected:Snapshot.reply_view{live.reply == Some selected /\
+      selected.header == content.header_bytes /\ selected.body == content.body_bytes})
+    (model:Trace.handshake_model{live.suite == Some model.suite})
+    (before after:HS.mem) (st:stb{B.live before st /\ B.live after st})
+    (plain:ibuf{B.live before plain /\ B.length plain ==
+        (if c.socket.drive.response_remaining <= 16384 then c.socket.drive.response_remaining else 16384) /\
+      B.as_seq before plain == Chunks.response_chunk 16384 selected.header selected.body live.sent})
+    (out:ibuf{B.live after out /\ B.length out == 20480})
+    (returned:U32.t)
+    (written:nat{written == U32.v returned /\ Trace.application_state (B.as_seq before st) model /\
+      Trace.successful_application_seal before after st plain out written})
+  : GTot (next:App.connection{App.next c at App.Seal == Some next /\ next.active_reply == Some reply} &
+      report:Poll.staged_response{Poll.staged_response_matches live report /\ report.seal_ok /\
+        report.seal_word == Some returned /\
+        report.plaintext == Some (B.as_seq before plain) /\ report.output == S.slice (B.as_seq after out) 0 written /\
+        S.length report.output == next.socket.drive.output_pending} &
+      observation:Streams.observed_history at next (App.Step trace at App.Seal next) &
+      step:Reactor.transition at (Reactor.Established c) (Reactor.Established next){
+        Poll.step_matches_seal step report /\
+        step == Reactor.ApplicationStep App.Seal next report.output /\
+        Reactor.advance (Reactor.ApplicationHistory trace prior) at step ==
+          Reactor.ApplicationHistory (App.Step trace at App.Seal next) observation} &
+      (Http.active_response observation reply content &
+       Epoch.step_report aes (Reactor.ApplicationHistory trace prior) at step
+         (Epoch.Application model (Some (B.as_seq before st))) (Epoch.Application model (Some (B.as_seq after st))))) =
+  let observed = Reactor.ApplicationHistory trace prior in
+  Snapshot.capture_agrees observed live;
+  Trace.accepted_application_seal_matches_model before after st plain out model written;
+  let (| next, data, seen, retained, step |) =
+    Http.observe_native_application_seal prior at reply content witness live selected before after st model plain out written in
+  let _ = Snapshot.response_chunk_for_snapshot observed live selected in
+  let report:Poll.staged_response = {
+    Poll.plaintext = Some (B.as_seq before plain);
+    seal_word = Some returned;
+    seal_ok = true;
+    sent_before = live.sent;
+    sent_after = live.sent + B.length plain;
+    output = data;
+  } in
+  let change : Wake.change model App.Seal (Reactor.pending_wire observed) data
+      (B.as_seq before st) (Some (B.as_seq after st)) =
+    Wake.Sealed (B.as_seq before plain) (B.as_seq after st) in
+  let certificate : Wake.application_report model observed at (B.as_seq before st) step (Some (B.as_seq after st)) =
+    Wake.RecordedApplication #model #now #(Reactor.Established c) #observed #at #(B.as_seq before st) #c
+      App.Seal next data change in
+  (| next, report, seen, step,
+    (retained, Epoch.ApplicationStep model (B.as_seq before st) (Some (B.as_seq after st))
+      certificate (Gate.Unchanged ())) |)
+
+noextract let observe_response_close
+    (aes:bool) (#now:nat) (#c:App.connection{c.socket.position == Hs.Driving /\
+      App.action c == Driver.Respond /\ c.socket.drive.response_remaining == 0})
+    (#trace:App.history now c) (prior:Streams.observed_history now c trace) (at:nat{now <= at})
+    (live:Snapshot.iteration{Snapshot.agrees (Reactor.ApplicationHistory trace prior) live})
+    (reply:Snapshot.reply_view{live.reply == Some reply /\ reply.close})
+    (model:Trace.handshake_model{live.suite == Some model.suite})
+    (before after:HS.mem) (st:stb{B.live before st /\ B.live after st})
+    (out:ibuf{B.live after out /\ B.length out >= 24})
+    (returned:U32.t)
+    (written:nat{written == U32.v returned /\ (written == 0 \/ written == 24) /\
+      Trace.application_state (B.as_seq before st) model /\
+      alert_output before st 1uy 0uy (B.as_seq after out) written after})
+  : GTot (next:App.connection{App.next c at (App.RetireAndClose (App.CloseOutput written)) == Some next} &
+      report:Poll.retired_reply{Poll.retired_reply_matches live report /\
+        report.retirement == Poll.RetiredClose (Some (S.slice (B.as_seq after out) 0 written))} &
+      step:Reactor.transition at (Reactor.Established c) (Reactor.Established next){
+        Poll.step_matches_close step report /\
+        step == Reactor.ApplicationStep (App.RetireAndClose (App.CloseOutput written)) next
+          (S.slice (B.as_seq after out) 0 written)} &
+      (word:U32.t{word == returned /\ U32.v word == written} &
+       Epoch.step_report aes (Reactor.ApplicationHistory trace prior) at step
+        (Epoch.Application model (Some (B.as_seq before st))) (Epoch.Application model (Some (B.as_seq after st))))) =
+  let observed = Reactor.ApplicationHistory trace prior in
+  Snapshot.capture_agrees observed live;
+  Poll.retirement_uses_a_complete_drained_reply (Reactor.Established c) observed live;
+  Trace.certify_application_alert model (B.as_seq before st) (B.as_seq after st) 1uy 0uy (B.as_seq after out) written;
+  let (| _, next, data, step, _ |) = Http.apply_local_close_report prior at live reply before after st model out written in
+  let report:Poll.retired_reply = {
+    Poll.consumed = reply.consumed;
+    pending_request = live.request;
+    sent_after = 0;
+    reply_active = false;
+    retirement = Poll.RetiredClose (Some data);
+    completion = None;
+  } in
+  let change = Wake.report_local_close model (Reactor.pending_wire observed) before after st out written in
+  let event = App.RetireAndClose (App.CloseOutput written) in
+  let certificate : Wake.application_report model observed at (B.as_seq before st) step (Some (B.as_seq after st)) =
+    Wake.RecordedApplication #model #now #(Reactor.Established c) #observed #at #(B.as_seq before st) #c
+      event next data change in
+  (| next, report, step, (| returned,
+    Epoch.ApplicationStep model (B.as_seq before st) (Some (B.as_seq after st)) certificate (Gate.Unchanged ()) |) |)

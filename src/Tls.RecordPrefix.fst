@@ -779,6 +779,21 @@ private let reported_flight_has_enabled_suite
       Tls.Server.established_handshake_selects_suite (B.as_seq after st) aes alpn client (B.as_seq before rnd)
         (transcript after st tr) (B.as_seq before chain) (B.as_seq before pkey) data)
 
+private let handshake_report_has_enabled_suite
+    (before after:FStar.HyperStack.mem) (st:stb) (tr:trb)
+    (chain:ibuf{B.length chain <= 12000}) (pkey:ibuf{B.length pkey == 32}) (rnd:ibuf{B.length rnd == 96})
+    (wire:ibuf) (out:ibuf{B.length out == 20480}) (res:resb)
+  : Lemma
+      (requires phase_at before st == 0uy /\ B.get after res 3 == 0ul /\ U32.v (B.get after res 0) > 0 ==>
+        9 <= B.length wire /\ reported_server_flight before after st tr chain pkey rnd wire out res
+          (read_be16 (B.as_seq before wire) 3))
+      (ensures phase_at before st == 0uy /\ B.get after res 3 == 0ul /\ U32.v (B.get after res 0) > 0 ==>
+        (let suite = B.get after st (U32.v o_suite) in
+         (suite == 1uy \/ suite == 3uy) /\ (suite == 1uy ==> B.get before st (U32.v o_aesok) == 1uy))) =
+  if phase_at before st = 0uy && B.get after res 3 = 0ul && B.get after res 0 <> 0ul then
+    reported_flight_has_enabled_suite before after st tr chain pkey rnd wire out res
+      (read_be16 (B.as_seq before wire) 3)
+
 (* The public input call sees the exact pending prefix of this history.
    Its report contributes the server flight or terminal alert bytes from
    the live output buffer, using the close buffer when shutdown synthesized an alert. *)
@@ -847,9 +862,7 @@ noextract let observe_native_handshake_input
            Snapshot.permits (Some (Snapshot.capture live)) (Snapshot.capture updated)))}) =
   let reactor_prior = Reactor.HandshakeHistory trace prior in
   Snapshot.capture_agrees reactor_prior live;
-  (if phase_at before st = 0uy && B.get after res 3 = 0ul && B.get after res 0 <> 0ul then
-     reported_flight_has_enabled_suite before after st tr chain pkey rnd wire out res
-       (read_be16 (B.as_seq before wire) 3));
+  handshake_report_has_enabled_suite before after st tr chain pkey rnd wire out res;
   let (| report, next, _ |) =
     apply_native_handshake_report trace at before after st (B.as_seq before wire) res fallback register_ok in
   let event = Handshake.TlsResult report register_ok in

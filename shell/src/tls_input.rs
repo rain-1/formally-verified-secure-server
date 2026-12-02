@@ -5,6 +5,14 @@ pub const RECORD_INPUT_CAP: usize = 16700;
 pub const RECORD_OUTPUT_CAP: usize = 20480;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeInputReport {
+    pub wire_len: usize,
+    pub app_capacity: usize,
+    // Consumed wire, native output, delivered application bytes, disposition.
+    pub words: [u32; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disposition {
     Continue,
     Fatal,

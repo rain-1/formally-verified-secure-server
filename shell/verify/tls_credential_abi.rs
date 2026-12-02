@@ -9,6 +9,9 @@ mod socket_io;
 #[path = "../src/tls_input.rs"]
 mod tls_input;
 
+#[cfg(kani_dispatch)]
+use deployed::{self as core, connection};
+
 mod linux {
     pub fn fill_random(_bytes: &mut [u8]) -> std::io::Result<()> {
         Ok(())
@@ -32,6 +35,56 @@ mod deployed {
     include!("../src/core.rs");
 
     use std::ptr;
+
+    fn assert_native_input_report(
+        actual: Option<NativeInputReport>,
+        expected: Option<NativeInputReport>,
+    ) {
+        match (actual, expected) {
+            (None, None) => (),
+            (Some(actual), Some(expected)) => {
+                assert_eq!(actual.wire_len, expected.wire_len);
+                assert_eq!(actual.app_capacity, expected.app_capacity);
+                let [consumed, output, app, status] = actual.words;
+                let [want_consumed, want_output, want_app, want_status] = expected.words;
+                assert_eq!(consumed, want_consumed);
+                assert_eq!(output, want_output);
+                assert_eq!(app, want_app);
+                assert_eq!(status, want_status);
+            }
+            _ => panic!("native input call presence differs from the modeled call"),
+        }
+    }
+
+    #[cfg(kani_dispatch)]
+    pub(crate) mod connection {
+        include!("../src/connection.rs");
+
+        mod snapshot_proof {
+            include!("tls_snapshot.rs");
+        }
+
+        mod retry_proof {
+            include!("tls_retry.rs");
+        }
+
+        mod receive_proof {
+            include!("tls_receive.rs");
+        }
+
+        mod parse_proof {
+            include!("http_parse_action.rs");
+        }
+
+        mod response_proof {
+            include!("tls_response_action.rs");
+        }
+    }
+
+    #[cfg(kani_dispatch)]
+    mod dispatch {
+        include!("tls_dispatch.rs");
+    }
 
     #[derive(Clone, Copy)]
     struct CredentialCase {
@@ -198,6 +251,15 @@ mod deployed {
         result.copy_from_nonoverlapping(expected.words.as_ptr(), expected.words.len());
     }
 
+    fn assert_http_call_report(report: NativeHttpReport, call: HttpCall) {
+        assert_eq!(report.request_len as usize, call.request.1);
+        assert_eq!(report.entry_count as usize * 4, call.entries.1);
+        assert_eq!(report.blob_len as usize, call.blob.1);
+        let word: usize = kani::any();
+        kani::assume(word < call.words.len());
+        assert_eq!(report.words[word], call.words[word]);
+    }
+
     #[kani::proof]
     #[kani::stub(Http_Server_handle, model_http_handle)]
     fn http_parse_to_reply_selects_the_reported_slices() {
@@ -230,14 +292,16 @@ mod deployed {
             });
         }
         let mut parse_pending = true;
+        let mut native = None;
         let parsed = crate::socket_io::parse_request_step(
             &request,
             request_len,
             &mut parse_pending,
-            |input| self::request(input, &site, &mut header),
+            |input| self::request(input, &site, &mut header, &mut native),
         );
         assert!(!parse_pending);
         assert!(unsafe { HTTP_CALLED });
+        assert_http_call_report(native.unwrap(), unsafe { HTTP_CALL.unwrap() });
         let [status, consumed, head, start, length, close, ..] = words;
         let (used, head, start, len) = (
             consumed as usize,
@@ -664,7 +728,9 @@ mod deployed {
             };
         }
 
-        let record = state.seal(&plain[..len], &mut wire);
+        let mut seal_word = Some(123);
+        let record = state.seal(&plain[..len], &mut wire, &mut seal_word);
+        assert_eq!(seal_word, (len <= MAX_PLAINTEXT).then_some(sealed));
         assert_eq!(unsafe { SEAL_CALLS }, u8::from(len <= MAX_PLAINTEXT));
         if len <= MAX_PLAINTEXT && sealed as usize == len + 22 {
             assert!(matches!(record, Ok(n) if n == len + 22));
@@ -675,7 +741,9 @@ mod deployed {
         } else {
             assert!(matches!(record, Err(error) if error.kind() == io::ErrorKind::InvalidData));
         }
-        let alert = state.close(&mut wire);
+        let mut close_word = None;
+        let alert = state.close(&mut wire, &mut close_word);
+        assert_eq!(close_word, Some(closed));
         assert_eq!(unsafe { CLOSE_CALLS }, 1);
         let valid_close = if phase == 0 {
             closed == 7
@@ -731,7 +799,8 @@ mod deployed {
             assert_eq!(credentials.aes_ok(), aes);
             let mut state = TlsState::new(&credentials);
             let mut out = [0; RECORD_OUTPUT_CAP];
-            assert!(state.input(&[], &mut out, &mut []).is_ok());
+            let mut native = None;
+            assert!(state.input(&[], &mut out, &mut [], &mut native).is_ok());
             let input = [0; crate::tls_input::RECORD_INPUT_CAP];
             let mut app = [0; REQUEST_CAP];
             let input_len: usize = kani::any();
@@ -739,7 +808,7 @@ mod deployed {
             kani::assume(input_len <= input.len() && app_len <= app.len());
             unsafe { INPUT_LENGTHS = (input_len, app_len) };
             assert!(state
-                .input(&input[..input_len], &mut out, &mut app[..app_len])
+                .input(&input[..input_len], &mut out, &mut app[..app_len], &mut native)
                 .is_ok());
             assert_eq!(unsafe { CORE_CALLS }, 2);
         } else {
@@ -823,13 +892,23 @@ mod deployed {
         }
         let mut wire_len = input_len;
         let mut request_len = old_request;
+        let mut native_report = None;
+        let mut fallback_word = None;
         let received = process_tls_input(
             (&mut wire[..], &mut wire_len),
             (&mut request[..], &mut request_len),
             (&mut transmit, &mut output),
             &mut tls,
-            TlsState::input,
-            TlsState::close,
+            |state, wire, output, app| state.input(wire, output, app, &mut native_report),
+            |state, output| state.close(output, &mut fallback_word),
+        );
+        assert_native_input_report(
+            native_report,
+            (input_len != 0).then_some(NativeInputReport {
+                wire_len: input_len,
+                app_capacity: REQUEST_CAP - old_request,
+                words: native.words,
+            }),
         );
         let spans = ReceiveSpans::capture(
             (&wire[..], wire_len),
@@ -837,6 +916,7 @@ mod deployed {
             (&transmit, &output),
         );
         let synthesized = status == 2 && emitted == 0;
+        assert_eq!(fallback_word, synthesized.then_some(close_len));
         let close_failed = synthesized && close_len == 25;
         assert_eq!(unsafe { CORE_CALLS }, u8::from(input_len != 0));
         assert_eq!(unsafe { ENTROPY_CALLS }, 0);
@@ -1041,17 +1121,27 @@ mod deployed {
         assert_eq!(before.request_pending, 0);
         assert_eq!(before.response_remaining, 0);
 
+        let mut native = None;
+        let mut fallback_word = None;
         let result = process_tls_input(
             (&mut rx[..], &mut rx_len),
             (&mut request, &mut request_len),
             (&mut tx, &mut output),
             &mut state,
-            TlsState::input,
-            TlsState::close,
+            |state, wire, output, app| state.input(wire, output, app, &mut native),
+            |state, output| state.close(output, &mut fallback_word),
         );
         let has_input = available != 0;
         let needs_random = phase == 0 && has_input;
         let failed = needs_random && entropy_failure;
+        assert_native_input_report(
+            native,
+            (has_input && !failed).then_some(NativeInputReport {
+                wire_len: available,
+                app_capacity: REQUEST_CAP,
+                words: [consumed as u32, emitted as u32, 0, status],
+            }),
+        );
         assert_eq!(
             state.receive_gate_open(),
             !has_input || (!failed && status == 0)
@@ -1060,6 +1150,7 @@ mod deployed {
         assert_eq!(unsafe { ENTROPY_CALLS }, u8::from(needs_random));
         assert_eq!(request_len, 0);
         let has_fallback = has_input && !failed && status == 2 && emitted == 0;
+        assert_eq!(fallback_word, has_fallback.then_some(close_len));
         assert_eq!(unsafe { CLOSE_CALLS }, u8::from(has_fallback));
         if failed {
             assert!(matches!(result, Err(failure) if failure.committed.is_none()

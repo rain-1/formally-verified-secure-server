@@ -1,6 +1,8 @@
 # Targets:
 #   make verify   verify all F* sources
 #   make verify-shell-tls   verify Rust TLS ingress, queued writes, and startup credentials with Kani
+#   make verify-shell-dispatch   check the bounded TLS wake and writable resumption harness
+#   make verify-shell-table   check token routing in a bounded Rust connection table
 #   make verify-aes-backend   verify the vendored AES-GCM dispatch with CBMC
 #   make verify-aes-backend-deployment   check the linked AES-GCM initialization boundary
 #   make c        extract verified code to C (_build/c)
@@ -11,6 +13,7 @@ E := $(CURDIR)/.toolchain/everparse/everparse
 FSTAR := $(E)/bin/fstar.exe
 KRML := $(E)/bin/krml
 KANI ?= kani
+CARGO_KANI ?= cargo kani
 GOTO_CC ?= goto-cc
 CBMC ?= cbmc
 CACHE := _build/cache
@@ -38,12 +41,18 @@ FST_PROOFS := src/Tls.Sequence.fst src/Tls.ReceiveHistory.fst src/Tls.SocketIngr
   src/Tls.X25519Scalar.fst src/Tls.X25519Arithmetic.fst src/Tls.X25519Curve.fst \
   src/Tls.X25519Ladder.fst src/Tls.X25519.fst src/Tls.X25519Prime.fst src/Tls.X25519Group.fst \
   src/Tls.ByteSequence.fst src/Tls.ChaChaRoundTrip.fst src/Tls.PeerFinished.fst \
-  src/Tls.Der.fst src/Tls.CertificateDer.fst src/Tls.X509Leaf.fst \
+  src/Tls.Der.fst src/Tls.CertificateDer.fst src/Tls.X509Leaf.fst src/Tls.X509Extensions.fst \
+  src/Tls.X509Identity.fst src/Tls.X509Names.fst \
   src/Tls.P256Prime.fst src/Tls.P256Group.fst src/Tls.P256PointEncoding.fst src/Tls.P256Signing.fst \
-  src/Tls.PeerCertificate.fst src/Tls.PeerCredential.fst src/Tls.Trace.fst \
+  src/Tls.PeerCertificate.fst src/Tls.PeerCredential.fst src/Tls.X509Signature.fst src/Tls.X509Validity.fst \
+  src/Tls.X509Path.fst src/Tls.Trace.fst src/Tls.CaPeer.fst \
   src/Tls.HttpReply.fst src/Tls.HttpTrace.fst src/Tls.NativeReceive.fst src/Tls.NativeEpoch.fst \
   src/Tls.TerminalEpoch.fst src/Tls.WakeEpoch.fst src/Tls.HandshakeWake.fst src/Tls.AcceptWake.fst \
-  src/Tls.PeerHandshake.fst src/Tls.PinnedPeer.fst
+  src/Tls.ReceiveGateEpoch.fst src/Tls.ConnectionEpoch.fst \
+  src/Tls.HandshakeReceiveEpoch.fst src/Tls.ApplicationReceiveEpoch.fst src/Tls.ResponseEpoch.fst src/Tls.PollEpoch.fst \
+  src/Tls.ActionEpoch.fst src/Tls.PollTable.fst src/Tls.PollTranscript.fst src/Tls.PeerHandshake.fst src/Tls.PinnedPeer.fst \
+  src/Tls.SecurityTrace.fst src/Tls.SecurityProjection.fst src/Tls.SecurityBudget.fst src/Tls.SecuritySchedule.fst \
+  src/Tls.ServerLoop.fst src/Tls.ServerBatch.fst
 CC ?= gcc
 OBJDUMP ?= objdump
 READELF ?= readelf
@@ -73,7 +82,7 @@ CORE_INCLUDE_DIRS := _build/c csrc/hacl csrc/krml csrc/everparse
 RUST_LINK := $(RUST_LIBS) $(addprefix -C link-arg=,$(LDFLAGS))
 export PATH := $(E)/bin:$(PATH)
 
-.PHONY: verify verify-shell-tls verify-aes-backend verify-aes-backend-deployment c native server server-static test-matrix fuzz timing ct-trace clean
+.PHONY: verify verify-shell-tls verify-shell-dispatch verify-shell-table verify-aes-backend verify-aes-backend-deployment c native server server-static test-matrix fuzz timing ct-trace clean
 verify:
 	@mkdir -p $(CACHE)
 	@for source in $(VALE_SOURCES) $(FST_AES_MODEL) $(FST_SOURCES) $(FST_PROOFS); do \
@@ -83,7 +92,7 @@ verify:
 	done
 
 verify-shell-tls:
-	mkdir -p _build/kani/input _build/kani/output _build/kani/staging _build/kani/retirement _build/kani/events _build/kani/socket-read _build/kani/credential _build/kani/credential-abi
+	mkdir -p _build/kani/input _build/kani/output _build/kani/staging _build/kani/retirement _build/kani/events _build/kani/socket-read _build/kani/credential _build/kani/credential-abi _build/kani/drive-actions _build/kani/action-seal
 	$(KANI) --target-dir _build/kani/input shell/verify/tls_input.rs
 	$(KANI) --target-dir _build/kani/output shell/verify/tls_output.rs
 	$(KANI) --target-dir _build/kani/retirement shell/verify/reply_retirement.rs
@@ -94,7 +103,34 @@ verify-shell-tls:
 	  --cbmc-args --arrays-uf-always
 	$(KANI) -Z unstable-options --target-dir _build/kani/credential shell/verify/tls_credential.rs \
 	  --cbmc-args --arrays-uf-always
-	$(KANI) -Z stubbing --target-dir _build/kani/credential-abi shell/verify/tls_credential_abi.rs
+	RUSTFLAGS="$(strip $(RUSTFLAGS) --check-cfg=cfg(kani_dispatch))" \
+	  $(KANI) -Z stubbing --target-dir _build/kani/credential-abi shell/verify/tls_credential_abi.rs
+	RUSTFLAGS="$(strip $(RUSTFLAGS) --edition=2021 --cfg=kani_dispatch --check-cfg=cfg(kani_dispatch) --check-cfg=cfg(test))" \
+	  $(KANI) -Z stubbing -Z unstable-options --target-dir _build/kani/drive-actions \
+	    --harness guarded_snapshot_uses_the_same_live_spans_and_reply \
+	    --harness epoll_dispatch_joins_a_blocked_write_to_its_retained_view \
+	    --harness receive_action_observes_the_committed_spans \
+	    --harness parse_action_observes_and_installs_the_native_reply \
+	    --harness half_close_action_observes_the_exact_result_and_activity \
+	    shell/verify/tls_credential_abi.rs --cbmc-args --symex-cache-dereferences
+	RUSTFLAGS="$(strip $(RUSTFLAGS) --edition=2021 --cfg=kani_dispatch --check-cfg=cfg(kani_dispatch) --check-cfg=cfg(test))" \
+	  $(KANI) -Z stubbing -Z unstable-options --target-dir _build/kani/action-seal \
+	    --harness seal_action_observes_the_exact_staged_plaintext_and_queue \
+	    --harness retirement_action_reports_its_exact_close_result \
+	    shell/verify/tls_credential_abi.rs --cbmc-args --symex-cache-dereferences --arrays-uf-always
+	$(CARGO_KANI) -Z stubbing --manifest-path shell/Cargo.toml --target-dir _build/kani/linux-abi \
+	  --bin secure-web-server --harness linux::abi_proof
+
+verify-shell-dispatch:
+	mkdir -p _build/kani/dispatch
+	ulimit -S -s 262144 && \
+	  RUSTFLAGS="$(strip $(RUSTFLAGS) --edition=2021 --cfg=kani_dispatch --check-cfg=cfg(kani_dispatch) --check-cfg=cfg(test))" \
+	  $(KANI) -Z stubbing -Z unstable-options --target-dir _build/kani/dispatch --no-assertion-reach-checks \
+	    --harness flight_retry_retains_exact_bytes_for_the_writable_wake shell/verify/tls_credential_abi.rs \
+	    --cbmc-args --symex-cache-dereferences
+
+verify-shell-table:
+	$(KANI) --target-dir _build/kani/poll-table shell/verify/connection_table.rs
 
 verify-aes-backend:
 	mkdir -p _build/aes-backend

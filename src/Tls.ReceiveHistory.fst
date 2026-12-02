@@ -29,3 +29,23 @@ let rec authentication_failure_budget (#accepts_input:bool) (#failures:nat)
   | FreshConnection -> ()
   | ReceiveStep prior _ _ -> authentication_failure_budget prior
   | ReceiveBlocked prior -> authentication_failure_budget prior
+
+(* Include each initialised receive gate, including gates on connections that
+   have already been removed. The peak size of the live table is irrelevant. *)
+noextract
+type receive_histories : nat -> nat -> Type0 =
+  | NoGate : receive_histories 0 0
+  | AddGate :
+      #gates:nat -> #count:nat -> #open_gate:bool -> #failed:nat ->
+      other:receive_histories gates count ->
+      gate:receive_history open_gate failed ->
+      receive_histories (gates + 1) (count + failed)
+
+let rec aggregate_authentication_failure_budget (#gates #failures:nat)
+    (histories:receive_histories gates failures)
+  : Lemma (ensures failures <= gates) (decreases histories) =
+  match histories with
+  | NoGate -> ()
+  | AddGate other gate ->
+      aggregate_authentication_failure_budget other;
+      authentication_failure_budget gate

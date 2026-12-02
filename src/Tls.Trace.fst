@@ -22,6 +22,7 @@ module U8 = FStar.UInt8
 module S = FStar.Seq
 module Spec = Tls.Spec
 module H = Tls.Hello
+module P256 = Spec.P256
 open Tls.Util
 open Tls.Crypto
 open Tls.State
@@ -119,6 +120,49 @@ noextract let modeled_handshake (client:Spec.bytes{4 <= S.length client /\ S.len
           shared_secret = Spec.x25519_shared scalar peer;
         } in
         model_flight client rnd (H.client_extensions body).http11 chain key material (U8.uint_to_t suite)
+
+#push-options "--fuel 4 --split_queries always --z3rlimit 350"
+private let signed_flight_has_signer (hello:Spec.bytes{S.length hello <= 20480})
+    (alpn:bool) (chain:Spec.bytes{S.length chain <= 12000}) (key:traffic_secret)
+    (rnd:Spec.bytes{S.length rnd = 96})
+  : Lemma (requires Some? (Spec.flight_signature hello alpn chain key rnd))
+          (ensures Some? (P256.secret_to_public (Spec.lift key))) =
+  let transcript = S.append hello (S.append (Spec.encrypted_extensions alpn) (Spec.certificate_message chain)) in
+  let message = Spec.server_cv_input (Spec.sha256 transcript) in
+  let nonce = Spec.certificate_signing_nonce rnd in
+  reveal_opaque (`%Spec.p256_sign_sha256) (Spec.p256_sign_sha256 message key nonce)
+
+private let model_flight_has_signer (client:Spec.bytes{S.length client <= 4100})
+    (rnd:Spec.bytes{S.length rnd = 96}) (alpn:bool) (chain:Spec.bytes{S.length chain <= 12000})
+    (key:traffic_secret) (material:hello_material) (suite:negotiated_suite)
+  : Lemma (requires Some? (model_flight client rnd alpn chain key material suite))
+          (ensures Some? (P256.secret_to_public (Spec.lift key))) =
+  let server = Spec.server_hello (S.slice rnd 0 32) material.session_id material.cipher_suite material.public_share in
+  signed_flight_has_signer (S.append client server) alpn chain key rnd
+
+let modeled_handshake_has_signer (client:Spec.bytes{4 <= S.length client /\ S.length client <= 4100})
+    (aes:bool) (chain:Spec.bytes{S.length chain <= 12000}) (key:traffic_secret)
+    (rnd:Spec.bytes{S.length rnd = 96})
+  : Lemma (requires Some? (modeled_handshake client aes chain key rnd))
+          (ensures Some? (P256.secret_to_public (Spec.lift key))) =
+  let body = S.slice client 4 (S.length client) in
+  let suite = H.client_suite body aes in
+  if S.length body < 35 || suite = 0 then ()
+  else
+    let sid_len = U8.v (S.index body 34) in
+    if sid_len > 32 || S.length body < 35 + sid_len then ()
+    else match selected_peer_share body with
+    | None -> ()
+    | Some peer ->
+        let scalar = ephemeral_scalar rnd in
+        let material = {
+          session_id = S.slice body 35 (35 + sid_len);
+          cipher_suite = 4864 + suite;
+          public_share = Spec.x25519_public scalar;
+          shared_secret = Spec.x25519_shared scalar peer;
+        } in
+        model_flight_has_signer client rnd (H.client_extensions body).http11 chain key material (U8.uint_to_t suite)
+#pop-options
 
 (* The credential flag needs only to imply AES availability. With the
    flag unset, the negotiated suite always has a backend. *)
@@ -1327,21 +1371,22 @@ noextract let peer_open_server_transcript (suite:negotiated_suite) (scalar:traff
               end
               else None
 
-private let modeled_record_opens (suite:negotiated_suite) (secret:traffic_secret)
+let modeled_record_opens_at_sequence (suite:negotiated_suite) (secret:traffic_secret)
+    (sequence:record_sequence)
     (plain:Spec.bytes{1 <= S.length plain /\ S.length plain <= 16624})
   : Lemma
       (ensures
         (let len = S.length plain + 16 in
          let hdr = Spec.record_header len in
          let cipher = Spec.record_encrypt (Spec.record_alg_for suite) (epoch_key suite secret)
-           (Spec.record_nonce (Spec.traffic_iv secret) sequence_zero) hdr plain in
+           (Spec.record_nonce (Spec.traffic_iv secret) sequence) hdr plain in
          let wire = S.append hdr cipher in
          S.index wire 0 == 23uy /\ read_be16 wire 3 == len /\
-         open_at_sequence suite secret sequence_zero wire len == Some plain)) =
+         open_at_sequence suite secret sequence wire len == Some plain)) =
   let len = S.length plain + 16 in
   let hdr = Spec.record_header len in
   let cipher = Spec.record_encrypt (Spec.record_alg_for suite) (epoch_key suite secret)
-    (Spec.record_nonce (Spec.traffic_iv secret) sequence_zero) hdr plain in
+    (Spec.record_nonce (Spec.traffic_iv secret) sequence) hdr plain in
   let wire = S.append hdr cipher in
   Tls.Flight.split_serialized wire hdr cipher;
   Tls.Flight.split_serialized hdr (S.append (S.create 1 23uy) (Spec.u16_be 771)) (Spec.u16_be len);
@@ -1352,8 +1397,8 @@ private let modeled_record_opens (suite:negotiated_suite) (secret:traffic_secret
   S.lemma_index_slice hdr 3 5 1;
   encoded_u16 len;
   record_round_trip suite (epoch_key suite secret)
-    (Spec.record_nonce (Spec.traffic_iv secret) sequence_zero) hdr plain;
-  assert (open_at_sequence suite secret sequence_zero wire len == Some plain)
+    (Spec.record_nonce (Spec.traffic_iv secret) sequence) hdr plain;
+  assert (open_at_sequence suite secret sequence wire len == Some plain)
 
 private let peer_matches_flight
     (client:Spec.bytes{4 <= S.length client /\ S.length client <= 4100})
@@ -1387,7 +1432,7 @@ private let peer_matches_flight
       let protected = S.append header encrypted in
       Tls.Flight.split_serialized model.server_wire records protected;
       let inner = S.append plain (S.create 1 22uy) in
-      modeled_record_opens suite shs inner;
+      modeled_record_opens_at_sequence suite shs sequence_zero inner;
       Tls.Flight.split_serialized inner plain (S.create 1 22uy);
       S.lemma_index_app2 plain (S.create 1 22uy) (S.length plain);
       Tls.PeerFinished.verifies_emitted_finished hello shs alpn chain signature
@@ -1442,7 +1487,7 @@ let generated_client_finished (model:handshake_model)
   let verify_data = Spec.finished_verify secret (Spec.sha256 transcript) in
   let msg = Spec.finished_message verify_data in
   let inner = peer_finished_inner secret transcript in
-  modeled_record_opens suite secret inner;
+  modeled_record_opens_at_sequence suite secret sequence_zero inner;
   reveal_opaque (`%Spec.finished_message) msg;
   let header = Spec.handshake_header 20uy 32 in
   Tls.Flight.split_serialized inner msg (S.create 1 22uy);

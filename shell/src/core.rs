@@ -3,8 +3,8 @@ use std::io;
 use std::sync::OnceLock;
 
 use crate::site::Site;
-use crate::socket_io::Reply;
-use crate::tls_input::{ReceiveGate, Record, RECORD_OUTPUT_CAP, REQUEST_CAP};
+use crate::socket_io::{NativeHttpReport, Reply};
+use crate::tls_input::{NativeInputReport, ReceiveGate, Record, RECORD_OUTPUT_CAP, REQUEST_CAP};
 
 pub const HEADER_CAP: usize = 4096;
 pub const MAX_PLAINTEXT: usize = 16384;
@@ -61,26 +61,37 @@ pub fn request(
     request: &[u8],
     site: &Site,
     header: &mut [u8; HEADER_CAP],
+    native: &mut Option<NativeHttpReport>,
 ) -> io::Result<Option<Reply>> {
+    *native = None;
     if request.len() > REQUEST_CAP {
         return Err(invalid_result());
     }
     let mut result = [0; 10];
     let (entries, blob) = site.as_parts();
+    let request_len = request.len() as u32;
+    let entry_count = (entries.len() / 4) as u32;
+    let blob_len = blob.len() as u32;
     // The site owns disjoint table and blob allocations. Request, header, and
     // the local result are separate from these allocations and each other.
     unsafe {
         Http_Server_handle(
             request.as_ptr(),
-            request.len() as u32,
+            request_len,
             entries.as_ptr(),
-            (entries.len() / 4) as u32,
+            entry_count,
             blob.as_ptr(),
-            blob.len() as u32,
+            blob_len,
             header.as_mut_ptr(),
             result.as_mut_ptr(),
         );
     }
+    *native = Some(NativeHttpReport {
+        request_len,
+        entry_count,
+        blob_len,
+        words: result,
+    });
     match result[0] {
         0 => Ok(None),
         1 => {
@@ -197,7 +208,9 @@ impl<'cred> TlsState<'cred> {
         input: &[u8],
         out: &mut [u8; RECORD_OUTPUT_CAP],
         app: &mut [u8],
+        native: &mut Option<NativeInputReport>,
     ) -> io::Result<Record> {
+        *native = None;
         let Self {
             credentials,
             state,
@@ -230,11 +243,22 @@ impl<'cred> TlsState<'cred> {
                     result.as_mut_ptr(),
                 );
             }
+            *native = Some(NativeInputReport {
+                wire_len: input.len(),
+                app_capacity: app.len(),
+                words: result,
+            });
             Ok(result)
         })
     }
 
-    pub fn seal(&mut self, plain: &[u8], out: &mut [u8; RECORD_OUTPUT_CAP]) -> io::Result<usize> {
+    pub fn seal(
+        &mut self,
+        plain: &[u8],
+        out: &mut [u8; RECORD_OUTPUT_CAP],
+        native: &mut Option<u32>,
+    ) -> io::Result<usize> {
+        *native = None;
         if plain.len() > MAX_PLAINTEXT {
             return Err(invalid_result());
         }
@@ -246,7 +270,9 @@ impl<'cred> TlsState<'cred> {
                 plain.len() as u32,
                 out.as_mut_ptr(),
             )
-        } as usize;
+        };
+        *native = Some(n);
+        let n = n as usize;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
@@ -259,11 +285,16 @@ impl<'cred> TlsState<'cred> {
         Ok(n)
     }
 
-    pub fn close(&mut self, out: &mut [u8; RECORD_OUTPUT_CAP]) -> io::Result<usize> {
+    pub fn close(
+        &mut self,
+        out: &mut [u8; RECORD_OUTPUT_CAP],
+        native: &mut Option<u32>,
+    ) -> io::Result<usize> {
         // The output is disjoint from the state and has at least 24 bytes.
         let plaintext = self.phase() == 0;
-        let n =
-            unsafe { Tls_Conn_close_notify(self.state.0.as_mut_ptr(), out.as_mut_ptr()) } as usize;
+        let n = unsafe { Tls_Conn_close_notify(self.state.0.as_mut_ptr(), out.as_mut_ptr()) };
+        *native = Some(n);
+        let n = n as usize;
         let valid = if plaintext {
             n == 7
         } else {

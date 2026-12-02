@@ -4,6 +4,7 @@ mod core;
 mod credential;
 mod linux;
 mod sandbox;
+mod server_loop;
 mod site;
 mod socket_io;
 mod tls_input;
@@ -12,16 +13,14 @@ use std::env;
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::Ipv4Addr;
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::time::Instant;
-use std::{collections::HashMap, os::fd::OwnedFd};
 
-use crate::connection::{Connection, ConnectionSocket};
-use crate::connection_events::{admit_socket, dispatch_live_socket, sweep_due, MAX_CONNECTIONS};
+use crate::connection::ConnectionSocket;
+use crate::connection_events::{clock_now, AcceptedSocket, Interest, LISTENER, POLL_BATCH_CAP};
 use crate::core::{Credentials, Secret, MAX_CHAIN, MAX_PLAINTEXT};
+use crate::server_loop::{ServerIo, ServerLoop};
 use site::Site;
-
-const LISTENER: u64 = 0;
 
 struct Settings {
     root: PathBuf,
@@ -126,39 +125,38 @@ impl ConnectionSocket for File {
     }
 }
 
-fn accept_ready<'cred>(
-    listener: &OwnedFd,
-    poller: &linux::Poller,
-    conns: &mut HashMap<u64, Box<Connection<'cred, File>>>,
-    next: &mut u64,
-    credentials: Option<&'cred Credentials>,
-) -> io::Result<()> {
-    for _ in 0..128 {
-        let socket = match linux::accept(listener) {
-            Ok(Some(socket)) => socket,
-            Ok(None) => break,
-            // A full descriptor table or a client abort is transient.
-            Err(err)
-                if matches!(
-                    err.raw_os_error(),
-                    Some(libc::EMFILE | libc::ENFILE | libc::ECONNABORTED)
-                ) =>
-            {
-                break
-            }
-            Err(err) => return Err(err),
-        };
-        if let Some((id, connection)) = admit_socket(
-            socket,
-            conns.len(),
-            next,
-            |socket, id, interest| poller.add(socket, id, linux::socket_events(interest)),
-            |socket| Box::new(Connection::new(socket, credentials)),
-        )? {
-            conns.insert(id, connection);
-        }
+struct LinuxServer<'a> {
+    listener: &'a OwnedFd,
+    poller: &'a linux::Poller,
+}
+
+impl ServerIo for LinuxServer<'_> {
+    type Socket = File;
+    type Event = libc::epoll_event;
+
+    fn stopping(&self) -> bool {
+        linux::stopping()
     }
-    Ok(())
+
+    fn wait(&self, storage: &mut [Self::Event; POLL_BATCH_CAP]) -> io::Result<usize> {
+        self.poller.wait(storage).map(|ready| ready.len())
+    }
+
+    fn notice(event: &Self::Event) -> (u64, u32) {
+        (event.u64, event.events)
+    }
+
+    fn accept(&self) -> io::Result<AcceptedSocket<Self::Socket>> {
+        linux::accept(self.listener)
+    }
+
+    fn register(&self, socket: &Self::Socket, id: u64, interest: Interest) -> io::Result<()> {
+        self.poller.add(socket, id, linux::socket_events(interest))
+    }
+
+    fn modify(&self, socket: &Self::Socket, id: u64, interest: Interest) -> io::Result<()> {
+        self.poller.modify(socket, id, linux::socket_events(interest))
+    }
 }
 
 fn run(settings: Settings) -> io::Result<()> {
@@ -178,48 +176,28 @@ fn run(settings: Settings) -> io::Result<()> {
     let listener = linux::listener(settings.bind, settings.port)?;
     let poller = linux::Poller::new()?;
     poller.add(&listener, LISTENER, libc::EPOLLIN as u32)?;
-    let mut conns = HashMap::with_capacity(MAX_CONNECTIONS);
-    let mut events = [libc::epoll_event { events: 0, u64: 0 }; 128];
-    let mut next = 1;
+    let server = ServerLoop::new();
+    let mut events = [libc::epoll_event { events: 0, u64: 0 }; POLL_BATCH_CAP];
     let mut scratch = Secret([0; MAX_PLAINTEXT]);
     linux::install_signals()?;
     if let Some((uid, gid)) = settings.ids {
         linux::drop_privileges(uid, gid)?;
     }
+    clock_now();
     sandbox::enter()?;
     eprintln!("listening on {}:{}", settings.bind, settings.port);
 
-    let mut swept = Instant::now();
-    while !linux::stopping() {
-        let n = poller.wait(&mut events)?;
-        for event in &events[..n] {
-            let id = event.u64;
-            if id == LISTENER {
-                accept_ready(
-                    &listener,
-                    &poller,
-                    &mut conns,
-                    &mut next,
-                    credentials.as_ref(),
-                )?;
-                continue;
-            }
-            let _ = dispatch_live_socket(&mut conns, id, |conn| {
-                conn.dispatch(
-                    linux::socket_ready(event.events),
-                    &site,
-                    &mut scratch.0,
-                    |socket, interest| poller.modify(socket, id, linux::socket_events(interest)),
-                )
-            });
-        }
-        let now = Instant::now();
-        if sweep_due(now.duration_since(swept)) {
-            swept = now;
-            conns.retain(|_, conn| conn.live_at(now));
-        }
-    }
-    Ok(())
+    server.run(
+        &LinuxServer {
+            listener: &listener,
+            poller: &poller,
+        },
+        &site,
+        credentials.as_ref(),
+        &mut events,
+        &mut scratch.0,
+        |_| {},
+    )
 }
 
 fn main() {

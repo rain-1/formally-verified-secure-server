@@ -1,6 +1,8 @@
 module Tls.ConnectionLifetime
 
 module L = FStar.List.Tot
+module S = FStar.Seq
+module U32 = FStar.UInt32
 
 type connection_phase =
   | Active
@@ -137,6 +139,44 @@ noextract let decide_event (registered:socket_interest) (event:socket_readiness)
   else match registered with
   | WatchRead -> if event.readable then Drive true else Ignore
   | WatchWrite -> if event.writable then Drive false else Ignore
+
+(* Linux epoll uses IN and RDHUP for read readiness, OUT for write readiness,
+   and ERR or HUP for removal. The Rust decoder is checked at these bit positions. *)
+private let epoll_flag (mask:U32.t) (place:pos) : Tot bool =
+  U32.v mask / place % 2 = 1
+
+let epoll_watch_mask (watch:socket_interest) : Tot U32.t =
+  match watch with
+  | WatchRead -> 0x2001ul
+  | WatchWrite -> 0x0004ul
+
+noextract let epoll_readiness (mask:U32.t) : Tot socket_readiness = {
+  readable = epoll_flag mask 1 || epoll_flag mask 8192;
+  writable = epoll_flag mask 4;
+  hung_up = epoll_flag mask 8 || epoll_flag mask 16;
+}
+
+let epoll_decision_matches_the_registered_watch (watch:socket_interest) (mask:U32.t)
+  : Lemma (
+      (let decision = decide_event watch (epoll_readiness mask) in
+       let fatal = epoll_flag mask 8 || epoll_flag mask 16 in
+       (decision == Remove <==> fatal) /\
+       (decision == Drive true <==> not fatal /\ watch == WatchRead /\
+         (epoll_flag mask 1 || epoll_flag mask 8192)) /\
+       (decision == Drive false <==> not fatal /\ watch == WatchWrite /\ epoll_flag mask 4))) =
+  match watch with | WatchRead -> () | WatchWrite -> ()
+
+let epoll_watch_mask_enables_its_own_wake (watch:socket_interest)
+  : Lemma (decide_event watch (epoll_readiness (epoll_watch_mask watch)) ==
+      Drive (WatchRead? watch)) =
+  match watch with | WatchRead -> () | WatchWrite -> ()
+
+noextract let checked_epoll_batch (#a:Type0) (events:S.seq a{S.length events == 128}) (count:nat)
+  : Tot (result:option (S.seq a){
+      match result with
+      | None -> count > 128
+      | Some ready -> count <= 128 /\ S.length ready == count /\ ready == S.slice events 0 count}) =
+  if count > 128 then None else Some (S.slice events 0 count)
 
 let write_interest_never_requests_a_read (event:socket_readiness)
   : Lemma

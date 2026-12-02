@@ -13,8 +13,115 @@ use socket_io::{
     ReceiveSpans, ReceiveStep, Reply, TlsOutput, Transfer, TransferObservation, WriteObservation,
     WriteStep, LINGER_READ_CAP,
 };
-use std::{cell::Cell, io::ErrorKind, ops::ControlFlow, time::Duration};
+use std::{cell::Cell, io::ErrorKind, ops::ControlFlow};
 use tls_input::{Disposition, ReceiveGate, Record, RECORD_OUTPUT_CAP, REQUEST_CAP};
+
+#[kani::proof]
+#[kani::unwind(2)]
+fn raw_epoll_flags_select_the_watch_action() {
+    let mask: u32 = kani::any();
+    let registered = if kani::any() {
+        Interest::Read
+    } else {
+        Interest::Write
+    };
+    let flag = |index: u32| (mask >> index) & 1 != 0;
+    let read = flag(0) || flag(13);
+    let write = flag(2);
+    let fatal = flag(3) || flag(4);
+    let ready = socket_ready(mask);
+    assert_eq!(ready.readable, read);
+    assert_eq!(ready.writable, write);
+    assert_eq!(ready.hung_up, fatal);
+    assert_eq!(socket_events(Interest::Read), (1 << 0) | (1 << 13));
+    assert_eq!(socket_events(Interest::Write), 1 << 2);
+
+    let mut read_first = None;
+    let outcome = dispatch_socket_event(
+        &mut (),
+        registered,
+        ready,
+        |_, readable| {
+            assert!(read_first.is_none());
+            read_first = Some(readable);
+            Ok(registered)
+        },
+        |_, _| unreachable!("the drive kept its interest"),
+    );
+    let expected = match registered {
+        Interest::Read if read && !fatal => Some(true),
+        Interest::Write if write && !fatal => Some(false),
+        _ => None,
+    };
+    assert_eq!(read_first, expected);
+    if fatal {
+        assert_eq!(outcome, DispatchOutcome::Hangup);
+    } else if expected.is_some() {
+        assert_eq!(outcome, DispatchOutcome::InterestUnchanged);
+    } else {
+        assert_eq!(outcome, DispatchOutcome::Ignored);
+    }
+}
+
+#[kani::proof]
+fn epoll_only_presents_the_returned_prefix() {
+    let events = [0u64; POLL_BATCH_CAP];
+    let count: usize = kani::any();
+    match poll_event_prefix(&events, count) {
+        None => assert!(count > POLL_BATCH_CAP),
+        Some(visible) => {
+            assert!(count <= POLL_BATCH_CAP);
+            assert_eq!(visible.len(), count);
+            assert!(std::ptr::eq(visible.as_ptr(), events.as_ptr()));
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(130)]
+fn epoll_batch_visits_the_prefix_in_order() {
+    let count: usize = kani::any();
+    let failed_visit: usize = kani::any();
+    let socket: u64 = kani::any();
+    let mask: u32 = kani::any();
+    kani::assume(count <= POLL_BATCH_CAP);
+    kani::assume(socket != LISTENER);
+
+    let event_at = |index| {
+        let id = if index % 3 == 1 { LISTENER } else { socket };
+        (id, mask.wrapping_add(index as u32))
+    };
+    let mut cursor = 0;
+    let result = run_poll_batch((0..count).map(event_at), |observed| {
+        assert!(cursor < count);
+        let (id, expected_mask) = event_at(cursor);
+        if id == LISTENER {
+            assert_eq!(observed, PollTarget::Listener);
+        } else {
+            assert_eq!(
+                observed,
+                PollTarget::Connection {
+                    id,
+                    mask: expected_mask
+                }
+            );
+        }
+        let failed = cursor == failed_visit;
+        cursor += 1;
+        if failed {
+            Err(ErrorKind::InvalidData.into())
+        } else {
+            Ok(())
+        }
+    });
+    if failed_visit < count {
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(cursor, failed_visit + 1);
+    } else {
+        assert!(result.is_ok());
+        assert_eq!(cursor, count);
+    }
+}
 
 fn any_progress() -> DriveProgress {
     let phase = match kani::any::<u8>() {
@@ -887,19 +994,20 @@ fn readiness_updates_only_a_live_socket() {
 
 #[kani::proof]
 fn sweep_and_expiry_use_exact_time_thresholds() {
-    let seconds: u64 = kani::any();
-    let subsecond: u32 = kani::any();
-    kani::assume(subsecond < 1_000_000_000);
-    let elapsed = Duration::new(seconds, subsecond);
-    let nanos = u128::from(seconds) * 1_000_000_000 + u128::from(subsecond);
+    let now: ClockTime = kani::any();
+    let previous: ClockTime = kani::any();
+    let last_activity: ClockTime = kani::any();
     let lingering: bool = kani::any();
     let timeout = if lingering {
         2_000_000_000
     } else {
         15_000_000_000
     };
-    assert_eq!(sweep_due(elapsed), nanos >= 1_000_000_000);
-    assert_eq!(live_after_idle(lingering, elapsed), nanos <= timeout);
+    assert_eq!(sweep_due(now, previous), now >= previous && now - previous >= 1_000_000_000);
+    assert_eq!(
+        live_after_idle(lingering, now, last_activity),
+        now <= last_activity || now - last_activity <= timeout
+    );
 }
 
 #[kani::proof]
@@ -1110,20 +1218,23 @@ fn admission_registers_read_before_constructing_a_connection() {
     assert_eq!(constructed, admitted);
     assert_eq!(socket_drops.get(), u8::from(!admitted));
     if live >= 4096 {
-        assert!(matches!(&result, Ok(None)));
+        assert!(matches!(&result, Admission::AtCapacity));
         assert_eq!(next, before);
     } else if before == u64::MAX {
-        assert!(result.is_err());
+        assert!(matches!(&result, Admission::IdsExhausted));
         assert_eq!(next, before);
     } else {
         assert_eq!(next, before + 1);
         if registered_ok {
             assert!(
-                matches!(&result, Ok(Some((id, accepted))) if *id == before && accepted.token == socket_token)
+                matches!(&result, Admission::Registered { id, connection } if *id == before && connection.token == socket_token)
             );
             assert!(live + 1 <= 4096);
         } else {
-            assert!(matches!(&result, Err(err) if err.kind() == ErrorKind::InvalidInput));
+            assert!(
+                matches!(&result, Admission::RegistrationFailed { id, error }
+                if *id == before && error.kind() == ErrorKind::InvalidInput)
+            );
         }
     }
     drop(result);

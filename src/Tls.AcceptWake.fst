@@ -20,6 +20,8 @@ noextract let waiting_for_hello (aes_enabled:bool)
     (native:state_bytes) : prop =
   Reactor.Handshaking? before /\ Hs.WaitingForHello? (Reactor.socket before).handshake /\
   (Reactor.socket before).suite == None /\ (Reactor.socket before).aes_enabled == aes_enabled /\
+  (Reactor.socket before).drive.mode == Tls.DriverProgress.Serving /\
+  (Reactor.socket before).drive.output_pending == 0 /\
   Reactor.receive_gate_open seen /\
   native == initial_state (if aes_enabled then 1uy else 0uy)
 

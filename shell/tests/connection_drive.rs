@@ -4,25 +4,44 @@
 mod connection;
 #[path = "../src/connection_events.rs"]
 mod connection_events;
+#[path = "../src/server_loop.rs"]
+mod server_loop;
 #[path = "../src/socket_io.rs"]
 mod socket_io;
 #[path = "../src/tls_input.rs"]
 mod tls_input;
 
 use connection::{
-    Connection, ConnectionSocket, DispatchObservation, DriveObservation, ReadTarget, TlsIteration,
+    dispatch_observed_socket, CloseObservation, Connection, ConnectionSocket, DispatchObservation,
+    DriveObservation, ReadTarget, SocketPollObservation, TlsIteration,
 };
 use connection_events::{
-    admit_socket, dispatch_live_socket, dispatch_socket_event, DispatchOutcome, DriveAction,
-    DrivePhase, DriveProgress, DriveSnapshot, Interest, SocketReady,
+    admit_ready, clock_now, dispatch_live_socket, dispatch_socket_event, run_poll_batch,
+    shutdown_live, sweep_idle, AcceptedSocket, AdmissionChange, DispatchOutcome, DriveAction,
+    DrivePhase, DriveProgress, DriveSnapshot, Interest, PollTarget, SocketDispatchReport,
+    SocketReady, ACCEPT_BATCH_CAP, EPOLL_HANGUP, EPOLL_READ, EPOLL_WRITE, LISTENER, POLL_BATCH_CAP,
 };
 use core::CloseBehavior;
+use server_loop::{ServerIo, ServerLoop, ServerObservation};
 use socket_io::{
     ReadObservation, ReceiveSpans, ReceiveStep, Retirement, TransferObservation, WriteObservation,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use std::time::Duration;
+use tls_input::{NativeInputReport, REQUEST_CAP};
+
+fn assert_native_input(native: Option<NativeInputReport>, wire_len: usize, words: [u32; 4]) {
+    assert_eq!(
+        native,
+        Some(NativeInputReport {
+            wire_len,
+            app_capacity: REQUEST_CAP,
+            words,
+        })
+    );
+}
 
 const FIRST_LEN: usize = 9;
 const WIRE: [u8; 15] = [22, 3, 3, 0, 4, 1, 0, 0, 0, 20, 3, 3, 0, 1, 1];
@@ -71,8 +90,8 @@ mod site {
 
 mod core {
     use crate::site::Site;
-    use crate::socket_io::Reply;
-    use crate::tls_input::{ReceiveGate, Record, RECORD_OUTPUT_CAP, REQUEST_CAP};
+    use crate::socket_io::{NativeHttpReport, Reply};
+    use crate::tls_input::{NativeInputReport, ReceiveGate, Record, RECORD_OUTPUT_CAP, REQUEST_CAP};
     use crate::{
         APPLICATION_PREFIX, CLOSE_ALERT, CLOSING_HEAD, CLOSING_INPUT, CLOSING_RECORD_LEN,
         COALESCED_WIRE, FINISHED_LEN, FIRST_LEN, FLIGHT, REQUESTS, RESPONSE_BODY, RESPONSE_HEADER,
@@ -102,6 +121,12 @@ mod core {
         pub close_behavior: Option<CloseBehavior>,
         pub close_calls: Cell<u8>,
         pub coalesced_finished: bool,
+    }
+
+    impl Credentials {
+        pub fn aes_ok(&self) -> bool {
+            self.aes_enabled
+        }
     }
 
     pub struct TlsState<'a> {
@@ -148,67 +173,93 @@ mod core {
             wire: &[u8],
             output: &mut [u8; RECORD_OUTPUT_CAP],
             app: &mut [u8],
+            native: &mut Option<NativeInputReport>,
         ) -> io::Result<Record> {
+            *native = None;
             let credentials = self.credentials;
             self.receive.input(wire.len(), app.len(), || {
-                let call = credentials.inputs.get();
-                credentials.inputs.set(call + 1);
-                assert_eq!(app.len(), REQUEST_CAP);
-                if credentials.close_behavior.is_some() {
-                    assert_eq!(call, 0);
-                    assert_eq!(wire, CLOSING_INPUT);
-                    if matches!(
-                        credentials.close_behavior,
-                        Some(CloseBehavior::AlertOnReceive | CloseBehavior::FailOnReceive)
-                    ) {
-                        return Ok([CLOSING_RECORD_LEN as u32, 0, 0, 2]);
-                    }
-                    app[..REQUESTS.len()].copy_from_slice(REQUESTS);
-                    return Ok([CLOSING_RECORD_LEN as u32, 0, REQUESTS.len() as u32, 0]);
-                }
-                let handshake = if credentials.coalesced_finished {
-                    &COALESCED_WIRE[..]
-                } else {
-                    &WIRE[..]
-                };
-                match call {
-                    0 | 1 => {
-                        assert_eq!(wire, &WIRE[..credentials.split]);
-                        Ok([0; 4])
-                    }
-                    2 => {
-                        assert_eq!(wire, handshake);
-                        output[..FLIGHT.len()].copy_from_slice(&FLIGHT);
-                        Ok([FIRST_LEN as u32, FLIGHT.len() as u32, 0, 0])
-                    }
-                    3 => {
-                        assert_eq!(wire, &handshake[FIRST_LEN..]);
-                        Ok([(WIRE.len() - FIRST_LEN) as u32, 0, 0, 0])
-                    }
-                    4 if credentials.coalesced_finished => {
-                        assert_eq!(wire, &handshake[WIRE.len()..]);
-                        Ok([FINISHED_LEN as u32, 0, 0, 0])
-                    }
-                    5 if credentials.coalesced_finished => {
-                        assert_eq!(wire, APPLICATION_PREFIX);
-                        Ok([0; 4])
-                    }
-                    _ => unreachable!(),
-                }
+                let words = Self::model_input(credentials, wire, output, app);
+                *native = Some(NativeInputReport {
+                    wire_len: wire.len(),
+                    app_capacity: app.len(),
+                    words,
+                });
+                Ok(words)
             })
         }
 
-        pub fn close(&mut self, output: &mut [u8; RECORD_OUTPUT_CAP]) -> io::Result<usize> {
+        fn model_input(
+            credentials: &Credentials,
+            wire: &[u8],
+            output: &mut [u8; RECORD_OUTPUT_CAP],
+            app: &mut [u8],
+        ) -> [u32; 4] {
+            let call = credentials.inputs.get();
+            credentials.inputs.set(call + 1);
+            assert_eq!(app.len(), REQUEST_CAP);
+            if credentials.close_behavior.is_some() {
+                assert_eq!(call, 0);
+                assert_eq!(wire, CLOSING_INPUT);
+                if matches!(
+                    credentials.close_behavior,
+                    Some(CloseBehavior::AlertOnReceive | CloseBehavior::FailOnReceive)
+                ) {
+                    return [CLOSING_RECORD_LEN as u32, 0, 0, 2];
+                }
+                app[..REQUESTS.len()].copy_from_slice(REQUESTS);
+                return [CLOSING_RECORD_LEN as u32, 0, REQUESTS.len() as u32, 0];
+            }
+            let handshake = if credentials.coalesced_finished {
+                &COALESCED_WIRE[..]
+            } else {
+                &WIRE[..]
+            };
+            match call {
+                0 | 1 => {
+                    assert_eq!(wire, &WIRE[..credentials.split]);
+                    [0; 4]
+                }
+                2 => {
+                    assert_eq!(wire, handshake);
+                    output[..FLIGHT.len()].copy_from_slice(&FLIGHT);
+                    [FIRST_LEN as u32, FLIGHT.len() as u32, 0, 0]
+                }
+                3 => {
+                    assert_eq!(wire, &handshake[FIRST_LEN..]);
+                    [(WIRE.len() - FIRST_LEN) as u32, 0, 0, 0]
+                }
+                4 if credentials.coalesced_finished => {
+                    assert_eq!(wire, &handshake[WIRE.len()..]);
+                    [FINISHED_LEN as u32, 0, 0, 0]
+                }
+                5 if credentials.coalesced_finished => {
+                    assert_eq!(wire, APPLICATION_PREFIX);
+                    [0; 4]
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        pub fn close(
+            &mut self,
+            output: &mut [u8; RECORD_OUTPUT_CAP],
+            native: &mut Option<u32>,
+        ) -> io::Result<usize> {
             self.credentials
                 .close_calls
                 .set(self.credentials.close_calls.get() + 1);
             match self.credentials.close_behavior.unwrap() {
                 CloseBehavior::Alert | CloseBehavior::AlertOnReceive => {
+                    *native = Some(CLOSE_ALERT.len() as u32);
                     output[..CLOSE_ALERT.len()].copy_from_slice(&CLOSE_ALERT);
                     Ok(CLOSE_ALERT.len())
                 }
-                CloseBehavior::Empty => Ok(0),
+                CloseBehavior::Empty => {
+                    *native = Some(0);
+                    Ok(0)
+                }
                 CloseBehavior::FailOnReceive | CloseBehavior::FailOnRetirement => {
+                    *native = Some(25);
                     Err(io::ErrorKind::BrokenPipe.into())
                 }
                 CloseBehavior::FailOnSeal => unreachable!("failed seal aborts before close"),
@@ -219,6 +270,7 @@ mod core {
             &mut self,
             plain: &[u8],
             output: &mut [u8; RECORD_OUTPUT_CAP],
+            native: &mut Option<u32>,
         ) -> io::Result<usize> {
             assert!(self.credentials.close_behavior.is_some());
             assert_eq!(
@@ -229,8 +281,10 @@ mod core {
                 self.credentials.close_behavior,
                 Some(CloseBehavior::FailOnSeal)
             ) {
+                *native = Some(0);
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
+            *native = Some(SEALED_RESPONSE.len() as u32);
             output[..SEALED_RESPONSE.len()].copy_from_slice(&SEALED_RESPONSE);
             Ok(SEALED_RESPONSE.len())
         }
@@ -238,11 +292,22 @@ mod core {
 
     pub fn request(
         request: &[u8],
-        _site: &Site,
+        site: &Site,
         header: &mut [u8; HEADER_CAP],
+        native: &mut Option<NativeHttpReport>,
     ) -> io::Result<Option<Reply>> {
         assert_eq!(request, REQUESTS);
         header[..RESPONSE_HEADER.len()].copy_from_slice(RESPONSE_HEADER);
+        let (entries, blob) = site.as_parts();
+        *native = Some(NativeHttpReport {
+            request_len: request.len() as u32,
+            entry_count: (entries.len() / 4) as u32,
+            blob_len: blob.len() as u32,
+            words: [
+                1, CLOSING_HEAD.len() as u32, RESPONSE_HEADER.len() as u32,
+                0, RESPONSE_BODY.len() as u32, 1, 0, 0, 0, 0,
+            ],
+        });
         Ok(Some(Reply {
             consumed: CLOSING_HEAD.len(),
             header_len: RESPONSE_HEADER.len(),
@@ -320,6 +385,7 @@ fn assert_partial_input_wake(
 }
 
 fn check_tls_iteration(snapshot: DriveSnapshot, action: DriveAction, tls: &TlsIteration<'_>) {
+    assert!(!tls.lingering);
     if action == DriveAction::ReceiveTls {
         assert!(tls.gate_open);
     }
@@ -329,6 +395,7 @@ fn check_tls_iteration(snapshot: DriveSnapshot, action: DriveAction, tls: &TlsIt
     }
     let (phase, remaining) = match (tls.reply, tls.response) {
         (Some(reply), Some((head, body))) => {
+            assert!((1..=tls.request.unwrap().len()).contains(&reply.consumed));
             assert_eq!(head.len(), reply.header_len);
             assert_eq!(body.len(), reply.body.len());
             assert!(!tls.closing);
@@ -371,6 +438,7 @@ fn observe_prefix_wake(
     retry: bool,
 ) -> io::Result<Interest> {
     let prefix = &WIRE[..connection.socket.split];
+    let previous_activity = connection.activity().0;
     let mut count = 0;
     let mut iterations = 0;
     let mut read_activity = None;
@@ -394,8 +462,10 @@ fn observe_prefix_wake(
                 read_activity = Some(last_activity);
                 if retry {
                     assert!(matches!(read.transfer, TransferObservation::Retry));
+                    assert_eq!(last_activity, previous_activity);
                 } else {
                     assert!(matches!(read.transfer, TransferObservation::Transferred(bytes) if bytes == prefix));
+                    assert!(last_activity >= previous_activity);
                 }
             }
             (1, DriveObservation::ReceiveTls {
@@ -405,8 +475,13 @@ fn observe_prefix_wake(
                 suite_after: None,
                 result: Ok(ReceiveStep::NeedMore),
                 gate_open_before: true, gate_open_after: true,
+                native,
+                fallback_close_word: None,
                 spans: ReceiveSpans { pending_wire, application: [], output: [], pending_request: [], closing: false },
-            }) => assert_eq!(pending_wire, prefix),
+            }) => {
+                assert_eq!(pending_wire, prefix);
+                assert_native_input(native, prefix.len(), [0; 4]);
+            }
             (position, other) => panic!("unexpected observation {position}: {other:?}"),
         }
         count += 1;
@@ -516,9 +591,9 @@ fn check_fragmented_input(
                             target: ReadTarget::Wire,
                             read:
                                 ReadObservation {
+                                    capacity: tls_input::RECORD_INPUT_CAP,
                                     pending: Some(pending),
                                     transfer: TransferObservation::Transferred(bytes),
-                                    ..
                                 },
                             ..
                         },
@@ -535,6 +610,8 @@ fn check_fragmented_input(
                             suite_after,
                             gate_open_before: true,
                             gate_open_after: true,
+                            native,
+                            fallback_close_word: None,
                             result: Ok(ReceiveStep::Progress { record, queued }),
                             spans:
                                 ReceiveSpans {
@@ -547,8 +624,15 @@ fn check_fragmented_input(
                         },
                     ) => {
                         assert_eq!(suite_after, suite);
+                        assert_native_input(
+                            native,
+                            wire.len(),
+                            [FIRST_LEN as u32, FLIGHT.len() as u32, 0, 0],
+                        );
                         assert_eq!(record.consumed, FIRST_LEN);
                         assert_eq!(record.output, FLIGHT.len());
+                        assert_eq!(record.app, 0);
+                        assert_eq!(record.disposition, tls_input::Disposition::Continue);
                         assert_eq!(*queued, FLIGHT.len());
                         assert_eq!(pending_wire, &wire[FIRST_LEN..]);
                         assert_eq!(output, &FLIGHT);
@@ -617,6 +701,7 @@ fn check_fragmented_input(
     assert_eq!(connection.socket.reads, 3);
     assert_eq!(connection.socket.writes, 2);
 
+    let before_writable_wake = connection.activity().0;
     let mut count = 0;
     let mut iterations = 0;
     let drained = dispatch_socket_event(
@@ -670,12 +755,16 @@ fn check_fragmented_input(
                             target: ReadTarget::Wire,
                             read:
                                 ReadObservation {
+                                    capacity: tls_input::RECORD_INPUT_CAP,
+                                    pending: Some(pending),
                                     transfer: TransferObservation::Skipped,
-                                    ..
                                 },
-                            ..
+                            last_activity,
                         },
-                    ) => {}
+                    ) => {
+                        assert_eq!(pending, &wire[FIRST_LEN..]);
+                        assert_eq!(last_activity, before_writable_wake);
+                    }
                     (
                         1,
                         DriveObservation::WriteTls {
@@ -701,6 +790,8 @@ fn check_fragmented_input(
                             suite_after,
                             gate_open_before: true,
                             gate_open_after: true,
+                            native,
+                            fallback_close_word: None,
                             result: Ok(ReceiveStep::Progress { record, queued: 0 }),
                             spans:
                                 ReceiveSpans {
@@ -712,11 +803,15 @@ fn check_fragmented_input(
                                 },
                         },
                     ) => {
-                        assert_eq!(
-                            (suite_before, suite_after),
-                            (suite, suite)
+                        assert_eq!((suite_before, suite_after), (suite, suite));
+                        assert_native_input(
+                            native,
+                            wire.len() - FIRST_LEN,
+                            [(WIRE.len() - FIRST_LEN) as u32, 0, 0, 0],
                         );
                         assert_eq!(record.consumed, WIRE.len() - FIRST_LEN);
+                        assert_eq!((record.output, record.app), (0, 0));
+                        assert_eq!(record.disposition, tls_input::Disposition::Continue);
                         assert_eq!(pending_wire, &wire[WIRE.len()..]);
                     }
                     (
@@ -728,6 +823,8 @@ fn check_fragmented_input(
                             suite_after,
                             gate_open_before: true,
                             gate_open_after: true,
+                            native: None,
+                            fallback_close_word: None,
                             result: Ok(ReceiveStep::EmptyInput),
                             spans:
                                 ReceiveSpans {
@@ -739,10 +836,7 @@ fn check_fragmented_input(
                                 },
                         },
                     ) if !coalesced_finished => {
-                        assert_eq!(
-                            (suite_before, suite_after),
-                            (suite, suite)
-                        );
+                        assert_eq!((suite_before, suite_after), (suite, suite));
                     }
                     (
                         3,
@@ -753,6 +847,8 @@ fn check_fragmented_input(
                             suite_after,
                             gate_open_before: true,
                             gate_open_after: true,
+                            native,
+                            fallback_close_word: None,
                             result: Ok(ReceiveStep::Progress { record, queued: 0 }),
                             spans:
                                 ReceiveSpans {
@@ -764,11 +860,15 @@ fn check_fragmented_input(
                                 },
                         },
                     ) if coalesced_finished => {
-                        assert_eq!(
-                            (suite_before, suite_after),
-                            (suite, suite)
+                        assert_eq!((suite_before, suite_after), (suite, suite));
+                        assert_native_input(
+                            native,
+                            wire.len() - WIRE.len(),
+                            [FINISHED_LEN as u32, 0, 0, 0],
                         );
                         assert_eq!(record.consumed, FINISHED_LEN);
+                        assert_eq!((record.output, record.app), (0, 0));
+                        assert_eq!(record.disposition, tls_input::Disposition::Continue);
                         assert_eq!(pending_wire, APPLICATION_PREFIX);
                     }
                     (
@@ -780,6 +880,8 @@ fn check_fragmented_input(
                             suite_after,
                             gate_open_before: true,
                             gate_open_after: true,
+                            native,
+                            fallback_close_word: None,
                             result: Ok(ReceiveStep::NeedMore),
                             spans:
                                 ReceiveSpans {
@@ -791,10 +893,8 @@ fn check_fragmented_input(
                                 },
                         },
                     ) if coalesced_finished => {
-                        assert_eq!(
-                            (suite_before, suite_after),
-                            (suite, suite)
-                        );
+                        assert_eq!((suite_before, suite_after), (suite, suite));
+                        assert_native_input(native, APPLICATION_PREFIX.len(), [0; 4]);
                         assert_eq!(pending_wire, APPLICATION_PREFIX);
                     }
                     (position, other) => panic!("unexpected observation {position}: {other:?}"),
@@ -919,6 +1019,27 @@ impl ConnectionSocket for ClosingSocket {
     }
 }
 
+fn check_guard_operation(guard: &mut Option<DriveAction>, event: &DriveObservation<'_>) {
+    let action = match event {
+        DriveObservation::Iteration { action, .. } => {
+            assert!(guard.replace(*action).is_none());
+            return;
+        }
+        DriveObservation::Read { .. } => {
+            assert!(guard.is_none());
+            return;
+        }
+        DriveObservation::WriteTls { .. } => DriveAction::WriteTls,
+        DriveObservation::ReceiveTls { .. } => DriveAction::ReceiveTls,
+        DriveObservation::ParseRequest { .. } => DriveAction::ParseRequest,
+        DriveObservation::SealReply { .. } | DriveObservation::RetireReply { .. } => {
+            DriveAction::Respond
+        }
+        DriveObservation::HalfClose { .. } => DriveAction::Linger,
+    };
+    assert_eq!(guard.take(), Some(action));
+}
+
 #[test]
 fn driver_half_closes_after_the_response_and_any_close_alert_drain() {
     for emits_alert in [true, false] {
@@ -944,8 +1065,10 @@ fn driver_half_closes_after_the_response_and_any_close_alert_drain() {
 
         let mut observations = 0;
         let mut iterations = 0;
+        let mut guard = None;
         assert!(matches!(
             connection.drive_observed(true, &site::Site, &mut scratch, |observation| {
+                check_guard_operation(&mut guard, &observation);
                 match (observations, observation) {
                     (
                         position,
@@ -1026,7 +1149,9 @@ fn driver_half_closes_after_the_response_and_any_close_alert_drain() {
                             suite_after: Some(3),
                             gate_open_before: true,
                             gate_open_after: true,
-                            result: Ok(ReceiveStep::Progress { queued: 0, .. }),
+                            native,
+                            fallback_close_word: None,
+                            result: Ok(ReceiveStep::Progress { record, queued: 0 }),
                             spans:
                                 ReceiveSpans {
                                     pending_wire,
@@ -1036,22 +1161,46 @@ fn driver_half_closes_after_the_response_and_any_close_alert_drain() {
                                     closing: false,
                                 },
                         },
-                    ) => assert_eq!(pending_wire, &CLOSING_INPUT[CLOSING_RECORD_LEN..]),
+                    ) => {
+                        assert_native_input(
+                            native,
+                            CLOSING_INPUT.len(),
+                            [CLOSING_RECORD_LEN as u32, 0, REQUESTS.len() as u32, 0],
+                        );
+                        assert_eq!(record.consumed, CLOSING_RECORD_LEN);
+                        assert_eq!((record.output, record.app), (0, REQUESTS.len()));
+                        assert_eq!(record.disposition, tls_input::Disposition::Continue);
+                        assert_eq!(pending_wire, &CLOSING_INPUT[CLOSING_RECORD_LEN..]);
+                    }
                     (
                         2,
                         DriveObservation::ParseRequest {
                             request: Some(REQUESTS),
+                            native: Some(report),
                             result: Ok(Some(reply)),
                             selected: Some((RESPONSE_HEADER, RESPONSE_BODY)),
                         },
                     ) => {
+                        assert_eq!(report.request_len as usize, REQUESTS.len());
+                        assert_eq!(report.entry_count, 0);
+                        assert_eq!(report.blob_len as usize, RESPONSE_BODY.len());
+                        assert_eq!(
+                            report.words,
+                            [
+                                1, CLOSING_HEAD.len() as u32, RESPONSE_HEADER.len() as u32,
+                                0, RESPONSE_BODY.len() as u32, 1, 0, 0, 0, 0,
+                            ]
+                        );
                         assert_eq!(reply.consumed, CLOSING_HEAD.len());
+                        assert_eq!(reply.header_len, RESPONSE_HEADER.len());
+                        assert_eq!(reply.body, 0..RESPONSE_BODY.len());
                         assert!(reply.close);
                     }
                     (
                         3,
                         DriveObservation::SealReply {
                             plaintext: Some(plaintext),
+                            native_word,
                             result: Ok(()),
                             sent_before: 0,
                             sent_after,
@@ -1063,6 +1212,7 @@ fn driver_half_closes_after_the_response_and_any_close_alert_drain() {
                             (RESPONSE_HEADER, RESPONSE_BODY)
                         );
                         assert_eq!(sent_after, plaintext.len());
+                        assert_eq!(native_word, Some(SEALED_RESPONSE.len() as u32));
                         assert_eq!(output, SEALED_RESPONSE);
                     }
                     (
@@ -1102,6 +1252,7 @@ fn driver_half_closes_after_the_response_and_any_close_alert_drain() {
             }),
             Ok(Interest::Write)
         ));
+        assert!(guard.is_none());
         assert_eq!(observations, 6);
         assert_eq!(iterations, 5);
         assert_eq!(connection.socket.writes, 2);
@@ -1120,91 +1271,96 @@ fn driver_half_closes_after_the_response_and_any_close_alert_drain() {
                     hung_up: false,
                 },
                 |conn, readable| {
-                    conn.drive_observed(readable, &site::Site, &mut scratch, |observation| {
-                        match (terminal_observations, observation) {
-                            (
-                                _,
-                                DriveObservation::Iteration {
-                                    snapshot,
-                                    action,
-                                    tls,
-                                },
-                            ) => {
-                                check_tls_iteration(snapshot, action, &tls);
-                                assert_eq!(tls.registered, Interest::Write);
-                                if terminal_observations == 0 && action == DriveAction::WriteTls {
-                                    assert_eq!(
-                                        tls.wire,
-                                        Some(&CLOSING_INPUT[CLOSING_RECORD_LEN..])
-                                    );
-                                    assert_eq!(tls.request, Some(REQUESTS));
-                                    assert_eq!(tls.queued, &SEALED_RESPONSE[3..]);
-                                    assert_eq!(
-                                        tls.response,
-                                        Some((RESPONSE_HEADER, RESPONSE_BODY))
-                                    );
-                                    assert_eq!(
-                                        tls.sent,
-                                        RESPONSE_HEADER.len() + RESPONSE_BODY.len()
-                                    );
+                    let mut guard = None;
+                    let result =
+                        conn.drive_observed(readable, &site::Site, &mut scratch, |observation| {
+                            check_guard_operation(&mut guard, &observation);
+                            match (terminal_observations, observation) {
+                                (
+                                    _,
+                                    DriveObservation::Iteration {
+                                        snapshot,
+                                        action,
+                                        tls,
+                                    },
+                                ) => {
+                                    check_tls_iteration(snapshot, action, &tls);
+                                    assert_eq!(tls.registered, Interest::Write);
+                                    if terminal_observations == 0 && action == DriveAction::WriteTls
+                                    {
+                                        assert_eq!(
+                                            tls.wire,
+                                            Some(&CLOSING_INPUT[CLOSING_RECORD_LEN..])
+                                        );
+                                        assert_eq!(tls.request, Some(REQUESTS));
+                                        assert_eq!(tls.queued, &SEALED_RESPONSE[3..]);
+                                        assert_eq!(
+                                            tls.response,
+                                            Some((RESPONSE_HEADER, RESPONSE_BODY))
+                                        );
+                                        assert_eq!(
+                                            tls.sent,
+                                            RESPONSE_HEADER.len() + RESPONSE_BODY.len()
+                                        );
+                                    }
+                                    if action == DriveAction::Linger {
+                                        assert!(tls.closing && tls.queued.is_empty());
+                                        assert_eq!(tls.request, Some(REQUESTS));
+                                        assert!(tls.reply.is_none());
+                                    }
+                                    return;
                                 }
-                                if action == DriveAction::Linger {
-                                    assert!(tls.closing && tls.queued.is_empty());
-                                    assert_eq!(tls.request, Some(REQUESTS));
-                                    assert!(tls.reply.is_none());
+                                (
+                                    _,
+                                    DriveObservation::Read {
+                                        target: ReadTarget::Wire,
+                                        read:
+                                            ReadObservation {
+                                                transfer: TransferObservation::Skipped,
+                                                ..
+                                            },
+                                        ..
+                                    }
+                                    | DriveObservation::WriteTls { .. },
+                                ) => return,
+                                (
+                                    0,
+                                    DriveObservation::RetireReply {
+                                        consumed,
+                                        result: Ok(Retirement::Close),
+                                        pending_request: REQUESTS,
+                                        sent_after: 0,
+                                        reply_active: false,
+                                        close:
+                                            Some(CloseObservation {
+                                                result: Ok(length),
+                                                native_word,
+                                                output,
+                                            }),
+                                    },
+                                ) => {
+                                    assert_eq!(consumed, CLOSING_HEAD.len());
+                                    let expected = if emits_alert { &CLOSE_ALERT[..] } else { &[] };
+                                    assert_eq!(*length, expected.len());
+                                    assert_eq!(native_word, Some(expected.len() as u32));
+                                    assert_eq!(output, expected);
                                 }
-                                return;
-                            }
-                            (
-                                _,
-                                DriveObservation::Read {
-                                    target: ReadTarget::Wire,
-                                    read:
-                                        ReadObservation {
-                                            transfer: TransferObservation::Skipped,
-                                            ..
-                                        },
-                                    ..
+                                (
+                                    1,
+                                    DriveObservation::HalfClose {
+                                        result: Ok(Interest::Read),
+                                        lingering: true,
+                                        ..
+                                    },
+                                ) => {}
+                                (index, other) => {
+                                    panic!("unexpected shutdown observation {index}: {other:?}")
                                 }
-                                | DriveObservation::WriteTls { .. },
-                            ) => return,
-                            (
-                                0,
-                                DriveObservation::RetireReply {
-                                    consumed,
-                                    result: Ok(Retirement::Close),
-                                    pending_request: REQUESTS,
-                                    sent_after: 0,
-                                    reply_active: false,
-                                },
-                            ) => {
-                                assert_eq!(consumed, CLOSING_HEAD.len());
                             }
-                            (
-                                1,
-                                DriveObservation::QueueClose {
-                                    result: Ok(length),
-                                    output,
-                                },
-                            ) => {
-                                let expected = if emits_alert { &CLOSE_ALERT[..] } else { &[] };
-                                assert_eq!(*length, expected.len());
-                                assert_eq!(output, expected);
-                            }
-                            (
-                                2,
-                                DriveObservation::HalfClose {
-                                    result: Ok(Interest::Read),
-                                    lingering: true,
-                                    ..
-                                },
-                            ) => {}
-                            (index, other) => {
-                                panic!("unexpected shutdown observation {index}: {other:?}")
-                            }
-                        }
-                        terminal_observations += 1;
-                    })
+                            terminal_observations += 1;
+                        });
+                    assert!(guard.is_none());
+                    result
                 },
                 |_, interest| {
                     assert_eq!(interest, Interest::Read);
@@ -1229,10 +1385,11 @@ fn driver_half_closes_after_the_response_and_any_close_alert_drain() {
             );
             assert_eq!(connection.socket.writes, 3);
         }
-        assert_eq!(terminal_observations, 3);
+        assert_eq!(terminal_observations, 2);
         assert!(connection.socket.half_closed.get());
         assert_eq!(connection.socket.reads, 1);
         connection.interest = Interest::Read;
+        let linger_activity = connection.activity().0;
         let mut observations = 0;
         for (event, expected) in [
             (
@@ -1268,18 +1425,20 @@ fn driver_half_closes_after_the_response_and_any_close_alert_drain() {
                     assert_eq!(expected, DispatchOutcome::InterestUnchanged);
                     assert!(readable);
                     conn.drive_observed(readable, &site::Site, &mut scratch, |observation| {
-                        assert!(matches!(
-                            observation,
-                            DriveObservation::Read {
-                                target: ReadTarget::Linger,
-                                read: ReadObservation {
+                        let DriveObservation::Read {
+                            target: ReadTarget::Linger,
+                            read:
+                                ReadObservation {
                                     capacity: socket_io::LINGER_READ_CAP,
                                     pending: Some(b"discard"),
                                     transfer: TransferObservation::Transferred(b"discard"),
                                 },
-                                ..
-                            }
-                        ));
+                            last_activity,
+                        } = observation
+                        else {
+                            panic!("unexpected linger observation: {observation:?}");
+                        };
+                        assert_eq!(last_activity, linger_activity);
                         observations += 1;
                     })
                 },
@@ -1296,6 +1455,7 @@ fn driver_half_closes_after_the_response_and_any_close_alert_drain() {
             );
         }
         assert_eq!(observations, 1);
+        assert_eq!(connection.activity(), (linger_activity, true));
         assert_eq!(connection.socket.reads, 2);
         assert_eq!(credentials.inputs.get(), 1);
         assert_eq!(credentials.close_calls.get(), 1);
@@ -1343,8 +1503,11 @@ fn driver_distinguishes_shutdown_and_registration_failure() {
         let mut shutdown_observations = 0;
         let mut register_attempted = false;
         let mut writable_wake = |conn: &mut Connection<'_, ClosingSocket>| {
+            let mut before_write = None;
             let mut before_shutdown = None;
-            conn.dispatch_observed(
+            let mut expected_completion = None;
+            let mut reported_completion = None;
+            let outcome = conn.dispatch_observed(
                 ready, &site::Site, &mut scratch,
                 |socket, interest| {
                     assert!(socket.half_closed.get());
@@ -1353,28 +1516,63 @@ fn driver_distinguishes_shutdown_and_registration_failure() {
                     register_attempted = true;
                     Err(io::ErrorKind::InvalidInput.into())
                 },
-                |observation| match observation {
-                    DispatchObservation::Drive(DriveObservation::Iteration { action: DriveAction::Linger, tls, .. }) => {
-                        assert!(!tls.lingering);
-                        before_shutdown = Some(tls.last_activity);
+                |observation| {
+                    assert!(reported_completion.is_none());
+                    if expected_completion.is_some() {
+                        assert!(matches!(observation, DispatchObservation::Complete { .. }));
                     }
-                    DispatchObservation::Drive(DriveObservation::HalfClose { result, lingering, last_activity }) => {
-                        if shutdown_fails {
-                            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::NotConnected));
-                            assert_eq!(Some(last_activity), before_shutdown);
-                        } else {
-                            assert!(matches!(result, Ok(Interest::Read)));
-                            assert!(last_activity >= before_shutdown.unwrap());
+                    match observation {
+                        DispatchObservation::Drive(DriveObservation::Iteration {
+                            action: DriveAction::WriteTls, tls, ..
+                        }) => before_write = Some(tls.last_activity),
+                        DispatchObservation::Drive(DriveObservation::Iteration {
+                            action: DriveAction::Linger, tls, ..
+                        }) => {
+                            assert!(!tls.lingering);
+                            before_shutdown = Some(tls.last_activity);
                         }
-                        assert_eq!(lingering, !shutdown_fails);
-                        shutdown_observations += 1;
+                        DispatchObservation::Drive(DriveObservation::WriteTls {
+                            write,
+                            last_activity,
+                        }) => {
+                            let previous = before_write.take().expect("the guard precedes the write");
+                            match write.transfer {
+                                TransferObservation::Retry => {
+                                    assert_eq!(last_activity, previous);
+                                    expected_completion = Some(DispatchOutcome::InterestUnchanged);
+                                }
+                                TransferObservation::Transferred(_) => {
+                                    assert!(last_activity >= previous);
+                                }
+                                other => panic!("unexpected application write result {other:?}"),
+                            }
+                        }
+                        DispatchObservation::Drive(DriveObservation::HalfClose {
+                            result, lingering, last_activity,
+                        }) => {
+                            if shutdown_fails {
+                                assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::NotConnected));
+                                assert_eq!(Some(last_activity), before_shutdown);
+                                expected_completion = Some(DispatchOutcome::DriveFailed);
+                            } else {
+                                assert!(matches!(result, Ok(Interest::Read)));
+                                assert!(last_activity >= before_shutdown.unwrap());
+                                expected_completion = Some(DispatchOutcome::RegistrationFailed(Interest::Read));
+                            }
+                            assert_eq!(lingering, !shutdown_fails);
+                            shutdown_observations += 1;
+                        }
+                        DispatchObservation::Complete { outcome, retained } => {
+                            assert_eq!(Some(outcome), expected_completion);
+                            assert_eq!(retained.is_some(), outcome == DispatchOutcome::InterestUnchanged);
+                            reported_completion = Some(outcome);
+                        }
+                        _ => {}
                     }
-                    DispatchObservation::Complete { outcome, retained, .. } => {
-                        assert_eq!(retained.is_some(), outcome == DispatchOutcome::InterestUnchanged);
-                    }
-                    _ => {}
                 },
-            )
+            );
+            assert_eq!(reported_completion, Some(outcome));
+            outcome
         };
         if emits_alert {
             assert_eq!(
@@ -1581,17 +1779,15 @@ fn driver_retires_the_reply_when_local_close_output_fails() {
                             pending_request: REQUESTS,
                             sent_after: 0,
                             reply_active: false,
+                            close:
+                                Some(CloseObservation {
+                                    result: Err(error),
+                                    native_word: Some(25),
+                                    output: [],
+                                }),
                         },
                     ) => {
                         assert_eq!(consumed, CLOSING_HEAD.len());
-                    }
-                    (
-                        1,
-                        DriveObservation::QueueClose {
-                            result: Err(error),
-                            output: [],
-                        },
-                    ) => {
                         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
                     }
                     (index, other) => {
@@ -1605,7 +1801,7 @@ fn driver_retires_the_reply_when_local_close_output_fails() {
     );
     assert_eq!(outcome, DispatchOutcome::DriveFailed);
     assert_eq!(outcome.retained_interest(Interest::Write), None);
-    assert_eq!(terminal_observations, 2);
+    assert_eq!(terminal_observations, 1);
     assert_eq!(credentials.close_calls.get(), 1);
     assert_eq!(connection.socket.reads, 1);
     assert_eq!(connection.socket.writes, 3);
@@ -1635,26 +1831,74 @@ fn retained_dispatch_returns_the_view_used_by_the_next_wake() {
     let mut connections = HashMap::new();
     let mut next = 17;
     let mut registered_at = None;
+    let mut admitted_at = None;
     for (id, credentials) in [(17, &credentials), (18, &handshake_credentials)] {
-        let (token, conn) = admit_socket(
-            ClosingSocket::default(),
-            connections.len(),
+        let mut offered = Some(ClosingSocket::default());
+        let live = connections.len();
+        let mut reports = 0;
+        admit_ready(
+            &mut connections,
             &mut next,
+            || {
+                Ok(offered
+                    .take()
+                    .map_or(AcceptedSocket::QueueDrained, AcceptedSocket::Socket))
+            },
             |socket, token, interest| {
                 assert_eq!(token, id);
                 assert_eq!(interest, Interest::Read);
                 assert_eq!(socket.reads, 0);
                 if id == 18 {
-                    registered_at = Some(std::time::Instant::now());
+                    registered_at = Some(clock_now());
                 }
                 Ok(())
             },
             |socket| Connection::new(socket, Some(credentials)),
+            |report| {
+                match report.change {
+                    AdmissionChange::Registered {
+                        id: token,
+                        connection,
+                    } => {
+                        assert_eq!(reports, 0);
+                        assert_eq!(token, id);
+                        assert_eq!((report.live_before, report.live_after), (live, live + 1));
+                        assert_eq!((report.next_before, report.next_after), (id, id + 1));
+                        let view = connection.tls_boundary(&site::Site).unwrap();
+                        let fixture_phase = if id == 17 { 2 } else { 0 };
+                        assert_eq!(
+                            (view.native_phase, view.registered),
+                            (fixture_phase, Interest::Read)
+                        );
+                        assert!(view.gate_open && !view.lingering);
+                        assert_eq!(view.wire, Some([].as_slice()));
+                        assert_eq!(view.request, Some([].as_slice()));
+                        assert!(view.queued.is_empty());
+                        assert!(!view.closing && !view.parse_pending);
+                        assert_eq!(view.sent, 0);
+                        assert!(view.reply.is_none() && view.response.is_none());
+                        if id == 18 {
+                            assert!(view.aes_enabled);
+                            assert_eq!(view.suite, None);
+                            admitted_at = Some(view.last_activity);
+                        }
+                    }
+                    AdmissionChange::QueueDrained => {
+                        assert_eq!(reports, 1);
+                        assert_eq!(
+                            (report.live_before, report.live_after),
+                            (live + 1, live + 1)
+                        );
+                        assert_eq!((report.next_before, report.next_after), (id + 1, id + 1));
+                    }
+                    _ => panic!("unexpected admission report"),
+                }
+                reports += 1;
+            },
         )
-        .unwrap()
         .unwrap();
-        assert_eq!(token, id);
-        assert!(connections.insert(token, conn).is_none());
+        assert_eq!(reports, 2);
+        assert!(connections.contains_key(&id));
     }
     let both = SocketReady {
         readable: true,
@@ -1663,12 +1907,23 @@ fn retained_dispatch_returns_the_view_used_by_the_next_wake() {
     };
     let mut scratch = [0; core::MAX_PLAINTEXT];
     let mut first_boundary = false;
-    let ignored = dispatch_live_socket(&mut connections, 18, |connection| {
+    let check_initial_view = |view: TlsIteration<'_>| {
+        assert_eq!(Some(view.last_activity), admitted_at);
+        assert!(view.last_activity >= registered_at.unwrap());
+        assert_eq!(view.registered, Interest::Read);
+        assert_eq!(view.native_phase, 0);
+        assert!(view.aes_enabled);
+        assert_eq!(view.suite, None);
+        assert_eq!(view.wire, Some(&[][..]));
+        assert_eq!(view.request, Some(&[][..]));
+        assert!(view.queued.is_empty());
+        assert!(view.gate_open && !view.closing && !view.parse_pending && !view.lingering);
+        assert!(view.reply.is_none() && view.response.is_none());
+        assert_eq!(view.sent, 0);
+    };
+    let drive = |connection: &mut Connection<'_, ClosingSocket>, ready| {
         connection.dispatch_observed(
-            SocketReady {
-                readable: false,
-                ..both
-            },
+            ready,
             &site::Site,
             &mut scratch,
             |_, _| unreachable!("read registration is already installed"),
@@ -1676,34 +1931,50 @@ fn retained_dispatch_returns_the_view_used_by_the_next_wake() {
                 DispatchObservation::Begin {
                     tls: Some(view), ..
                 } => {
-                    assert!(view.last_activity >= registered_at.unwrap());
-                    assert_eq!(view.registered, Interest::Read);
-                    assert_eq!(view.native_phase, 0);
-                    assert!(view.aes_enabled);
-                    assert_eq!(view.suite, None);
-                    assert_eq!(view.wire, Some(&[][..]));
-                    assert_eq!(view.request, Some(&[][..]));
-                    assert!(view.queued.is_empty());
-                    assert!(view.gate_open && !view.closing && !view.parse_pending && !view.lingering);
-                    assert!(view.reply.is_none() && view.response.is_none());
-                    assert_eq!(view.sent, 0);
+                    check_initial_view(view);
                     first_boundary = true;
                 }
                 DispatchObservation::Complete {
                     outcome: DispatchOutcome::Ignored,
-                    ..
+                    retained: Some(view),
                 } => {
                     assert!(first_boundary);
+                    check_initial_view(view);
                 }
                 other => panic!("unexpected initial observation {other:?}"),
             },
         )
-    });
-    assert_eq!(ignored, Some(DispatchOutcome::Ignored));
-    let mut suspended_at = None;
+    };
+    let ignored = dispatch_live_socket(
+        &mut connections,
+        18,
+        EPOLL_WRITE,
+        |conn| conn.interest,
+        drive,
+    );
+    assert_eq!(ignored.outcome, Some(DispatchOutcome::Ignored));
     assert_eq!(
-        dispatch_live_socket(&mut connections, 33, |_| panic!("stale token dispatched")),
-        None
+        (ignored.retained, ignored.live_before, ignored.live_after),
+        (Some(Interest::Read), 2, 2)
+    );
+    let mut suspended_at = None;
+    let mut lingered_at = None;
+    assert_eq!(
+        dispatch_live_socket(
+            &mut connections,
+            33,
+            EPOLL_READ,
+            |_| panic!("stale token has no watch"),
+            |_, _| panic!("stale token dispatched")
+        ),
+        SocketDispatchReport {
+            id: 33,
+            mask: EPOLL_READ,
+            live_before: 2,
+            live_after: 2,
+            outcome: None,
+            retained: None
+        }
     );
     for (from, to) in [
         (Interest::Read, Interest::Write),
@@ -1712,9 +1983,9 @@ fn retained_dispatch_returns_the_view_used_by_the_next_wake() {
         let expected = DispatchOutcome::InterestChanged(to);
         let mut boundaries = 0;
         let mut last_write = None;
-        let completed = dispatch_live_socket(&mut connections, 17, |connection| {
+        let drive = |connection: &mut Connection<'_, ClosingSocket>, ready| {
             connection.dispatch_observed(
-                both,
+                ready,
                 &site::Site,
                 &mut scratch,
                 |socket, watch| {
@@ -1731,11 +2002,14 @@ fn retained_dispatch_returns_the_view_used_by_the_next_wake() {
                         assert_eq!(view.registered, from);
                         assert!(!view.aes_enabled);
                         assert_eq!(view.suite, Some(3));
-                        assert!(!view.lingering);
+                        assert!(!view.lingering && !view.parse_pending);
                         if from == Interest::Write {
                             assert_eq!(Some(view.last_activity), suspended_at);
+                            assert_eq!(view.wire, Some(&CLOSING_INPUT[CLOSING_RECORD_LEN..]));
+                            assert_eq!(view.request, Some(REQUESTS));
                             assert_eq!(view.queued, &SEALED_RESPONSE[3..]);
                             assert_eq!(view.response, Some((RESPONSE_HEADER, RESPONSE_BODY)));
+                            assert_eq!(view.sent, RESPONSE_HEADER.len() + RESPONSE_BODY.len());
                         }
                         boundaries += 1;
                     }
@@ -1770,18 +2044,22 @@ fn retained_dispatch_returns_the_view_used_by_the_next_wake() {
                         assert_eq!(view.registered, to);
                         assert!(!view.aes_enabled);
                         assert_eq!(view.suite, Some(3));
+                        assert_eq!(view.wire, Some(&CLOSING_INPUT[CLOSING_RECORD_LEN..]));
                         assert_eq!(view.request, Some(REQUESTS));
                         assert_eq!(view.lingering, to == Interest::Read);
-                        assert!(view.gate_open);
+                        assert!(view.gate_open && !view.parse_pending);
                         if to == Interest::Write {
                             assert_eq!(Some(view.last_activity), last_write);
                             assert_eq!(view.queued, &SEALED_RESPONSE[3..]);
                             assert_eq!(view.response, Some((RESPONSE_HEADER, RESPONSE_BODY)));
+                            assert_eq!(view.sent, RESPONSE_HEADER.len() + RESPONSE_BODY.len());
                             suspended_at = Some(view.last_activity);
                         } else {
                             assert!(view.queued.is_empty());
-                            assert!(view.reply.is_none());
+                            assert!(view.reply.is_none() && view.response.is_none());
+                            assert_eq!(view.sent, 0);
                             assert!(Some(view.last_activity) >= suspended_at);
+                            lingered_at = Some(view.last_activity);
                         }
                         boundaries += 1;
                     }
@@ -1789,25 +2067,50 @@ fn retained_dispatch_returns_the_view_used_by_the_next_wake() {
                     other => panic!("unexpected socket observation {other:?}"),
                 },
             )
-        });
-        assert_eq!(completed, Some(expected));
+        };
+        let completed = dispatch_live_socket(
+            &mut connections,
+            17,
+            EPOLL_READ | EPOLL_WRITE,
+            |conn| conn.interest,
+            drive,
+        );
+        assert_eq!(completed.outcome, Some(expected));
+        assert_eq!(
+            (completed.id, completed.mask),
+            (17, EPOLL_READ | EPOLL_WRITE)
+        );
+        assert_eq!(
+            (
+                completed.retained,
+                completed.live_before,
+                completed.live_after
+            ),
+            (Some(to), 2, 2)
+        );
         assert_eq!(boundaries, 2);
     }
 
     let mut observed_removal = false;
-    let removed = dispatch_live_socket(&mut connections, 17, |connection| {
+    let drive = |connection: &mut Connection<'_, ClosingSocket>, ready| {
         connection.dispatch_observed(
-            SocketReady {
-                hung_up: true,
-                ..both
-            },
+            ready,
             &site::Site,
             &mut scratch,
             |_, _| unreachable!("hangup skips registration"),
             |event| match event {
                 DispatchObservation::Begin {
                     tls: Some(view), ..
-                } => assert!(view.lingering),
+                } => {
+                    assert!(view.lingering && !view.parse_pending);
+                    assert_eq!(Some(view.last_activity), lingered_at);
+                    assert_eq!(view.wire, Some(&CLOSING_INPUT[CLOSING_RECORD_LEN..]));
+                    assert_eq!(view.request, Some(REQUESTS));
+                    assert!(
+                        view.queued.is_empty() && view.reply.is_none() && view.response.is_none()
+                    );
+                    assert_eq!(view.sent, 0);
+                }
                 DispatchObservation::Complete {
                     outcome: DispatchOutcome::Hangup,
                     retained: None,
@@ -1815,12 +2118,707 @@ fn retained_dispatch_returns_the_view_used_by_the_next_wake() {
                 other => panic!("unexpected hangup observation {other:?}"),
             },
         )
-    });
-    assert_eq!(removed, Some(DispatchOutcome::Hangup));
+    };
+    let removed = dispatch_live_socket(
+        &mut connections,
+        17,
+        EPOLL_READ | EPOLL_WRITE | EPOLL_HANGUP,
+        |conn| conn.interest,
+        drive,
+    );
+    assert_eq!(removed.outcome, Some(DispatchOutcome::Hangup));
+    assert_eq!(
+        (removed.retained, removed.live_before, removed.live_after),
+        (None, 2, 1)
+    );
     assert!(observed_removal);
     assert!(!connections.contains_key(&17));
+    let stale = dispatch_live_socket(
+        &mut connections,
+        17,
+        EPOLL_WRITE,
+        |_| unreachable!("removed socket has no watch"),
+        |_, _| unreachable!("removed socket cannot be driven"),
+    );
+    assert_eq!((stale.live_before, stale.live_after), (1, 1));
+    assert_eq!((stale.outcome, stale.retained), (None, None));
     assert_eq!(connections[&18].socket.reads, 0);
     assert_eq!(connections[&18].interest, Interest::Read);
+}
+
+#[test]
+fn listener_reports_registration_failure_before_leaving_the_batch() {
+    let mut connections = HashMap::new();
+    let mut next = 1;
+    let mut accepts = 0;
+    let mut reports = Vec::new();
+    let mut listener = |target| {
+        assert_eq!(target, PollTarget::Listener);
+        admit_ready(
+            &mut connections,
+            &mut next,
+            || {
+                accepts += 1;
+                assert!(accepts <= 2);
+                Ok(AcceptedSocket::Socket(accepts))
+            },
+            |socket, id, interest| {
+                assert_eq!((*socket, interest), (id, Interest::Read));
+                if id == 2 {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(())
+                }
+            },
+            |socket| socket,
+            |report| {
+                let (id, admitted) = match report.change {
+                    AdmissionChange::Registered { id, connection } => {
+                        assert_eq!(*connection, id);
+                        (id, true)
+                    }
+                    AdmissionChange::RegistrationFailed { id } => (id, false),
+                    _ => panic!("unexpected admission change"),
+                };
+                reports.push((
+                    id,
+                    admitted,
+                    report.live_before,
+                    report.live_after,
+                    report.next_before,
+                    report.next_after,
+                ));
+            },
+        )
+    };
+    let error =
+        run_poll_batch([(LISTENER, EPOLL_READ), (1, EPOLL_READ)], &mut listener).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(reports, [(1, true, 0, 1, 1, 2), (2, false, 1, 1, 2, 3)]);
+    assert_eq!(next, 3);
+    assert_eq!(connections, HashMap::from([(1, 1)]));
+}
+
+#[test]
+fn listener_batches_reserve_the_last_tokens_before_exhaustion() {
+    let first_token = u64::MAX - ACCEPT_BATCH_CAP as u64;
+    let mut next = first_token;
+    let mut connections = HashMap::new();
+    let mut admissions = 0;
+    let mut attempts = 0;
+    let mut notifications = 0;
+    let mut exhausted = false;
+    let error = run_poll_batch(
+        [
+            (LISTENER, EPOLL_READ),
+            (LISTENER, EPOLL_READ),
+            (first_token, EPOLL_READ),
+        ],
+        |target| {
+            assert_eq!(target, PollTarget::Listener);
+            notifications += 1;
+            admit_ready(
+                &mut connections,
+                &mut next,
+                || {
+                    attempts += 1;
+                    Ok(AcceptedSocket::Socket(attempts))
+                },
+                |socket, id, interest| {
+                    assert_eq!(id, first_token + u64::try_from(*socket - 1).unwrap());
+                    assert_eq!(interest, Interest::Read);
+                    Ok(())
+                },
+                |socket| socket,
+                |report| match report.change {
+                    AdmissionChange::Registered { id, connection } => {
+                        assert_eq!(notifications, 1);
+                        assert_eq!(
+                            (*connection, id),
+                            (admissions + 1, first_token + admissions as u64)
+                        );
+                        assert_eq!(
+                            (report.live_before, report.live_after),
+                            (admissions, admissions + 1)
+                        );
+                        assert_eq!((report.next_before, report.next_after), (id, id + 1));
+                        admissions += 1;
+                    }
+                    AdmissionChange::IdsExhausted => {
+                        assert_eq!(notifications, 2);
+                        assert_eq!(
+                            (report.live_before, report.live_after),
+                            (ACCEPT_BATCH_CAP, ACCEPT_BATCH_CAP)
+                        );
+                        assert_eq!(
+                            (report.next_before, report.next_after),
+                            (u64::MAX, u64::MAX)
+                        );
+                        exhausted = true;
+                    }
+                    _ => panic!("unexpected admission report"),
+                },
+            )
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert!(exhausted);
+    assert_eq!(notifications, 2);
+    assert_eq!(admissions, ACCEPT_BATCH_CAP);
+    assert_eq!(attempts, ACCEPT_BATCH_CAP + 1);
+    assert_eq!(next, u64::MAX);
+    assert_eq!(connections.len(), ACCEPT_BATCH_CAP);
+    assert_eq!(connections[&(u64::MAX - 1)], ACCEPT_BATCH_CAP);
+}
+
+#[test]
+fn poll_observations_share_the_token_mask_and_terminal_outcome() {
+    let token = (1u64 << 63) | 5;
+    let extra_mask = 1u32 << 31;
+    let credentials = core::Credentials {
+        aes_enabled: false,
+        negotiated_suite: 3,
+        split: 0,
+        inputs: Cell::new(0),
+        close_behavior: None,
+        close_calls: Cell::new(0),
+        coalesced_finished: false,
+    };
+    let mut connections = HashMap::from([(
+        token,
+        Box::new(Connection::new(
+            ClosingSocket::default(),
+            Some(&credentials),
+        )),
+    )]);
+    connections.get_mut(&token).unwrap().interest = Interest::Write;
+    let mut scratch = [0; core::MAX_PLAINTEXT];
+    let cases = [
+        (
+            EPOLL_WRITE,
+            Some(DispatchOutcome::InterestChanged(Interest::Read)),
+            true,
+            5,
+        ),
+        (EPOLL_WRITE, Some(DispatchOutcome::Ignored), true, 2),
+        (EPOLL_HANGUP, Some(DispatchOutcome::Hangup), false, 2),
+        (EPOLL_READ, None, false, 0),
+    ];
+    let mut expected = cases.into_iter();
+    let dispatch = |target| {
+        let (known_mask, outcome, kept, wake_reports) =
+            expected.next().expect("one visit per ready event");
+        let mask = known_mask | extra_mask;
+        assert_eq!(target, PollTarget::Connection { id: token, mask });
+        let drives_socket = wake_reports == 5;
+        let before = connections.len();
+        let mut observed = 0;
+        let mut terminal = None;
+        dispatch_observed_socket(
+            &mut connections,
+            token,
+            mask,
+            &site::Site,
+            &mut scratch,
+            |_, interest| {
+                assert!(drives_socket);
+                assert_eq!(interest, Interest::Read);
+                Ok(())
+            },
+            |event| {
+                match event {
+                    SocketPollObservation::Wake {
+                        id,
+                        mask: raw,
+                        observation,
+                    } => {
+                        assert_eq!((id, raw), (token, mask));
+                        match observation {
+                            DispatchObservation::Begin { ready, tls } => {
+                                assert_eq!(observed, 0);
+                                assert_eq!(
+                                    ready,
+                                    SocketReady {
+                                        readable: false,
+                                        writable: known_mask == EPOLL_WRITE,
+                                        hung_up: known_mask == EPOLL_HANGUP,
+                                    }
+                                );
+                                let view = tls.expect("the token selects the admitted TLS socket");
+                                assert_eq!(
+                                    (view.registered, view.native_phase),
+                                    (
+                                        if drives_socket {
+                                            Interest::Write
+                                        } else {
+                                            Interest::Read
+                                        },
+                                        0
+                                    )
+                                );
+                                assert_eq!(
+                                    (view.wire, view.request, view.queued),
+                                    (Some(&[][..]), Some(&[][..]), &[][..])
+                                );
+                                assert!(!view.lingering);
+                            }
+                            DispatchObservation::Drive(DriveObservation::Read {
+                                target: ReadTarget::Wire,
+                                read:
+                                    ReadObservation {
+                                        transfer: TransferObservation::Skipped,
+                                        ..
+                                    },
+                                ..
+                            }) => {
+                                assert!(drives_socket);
+                                assert_eq!(observed, 1);
+                            }
+                            DispatchObservation::Drive(DriveObservation::Iteration {
+                                snapshot,
+                                action: DriveAction::ReceiveTls,
+                                tls,
+                            }) => {
+                                assert!(drives_socket);
+                                assert_eq!(observed, 2);
+                                check_tls_iteration(snapshot, DriveAction::ReceiveTls, &tls);
+                            }
+                            DispatchObservation::Drive(DriveObservation::ReceiveTls {
+                                result: Ok(ReceiveStep::EmptyInput),
+                                ..
+                            }) => {
+                                assert!(drives_socket);
+                                assert_eq!(observed, 3);
+                            }
+                            DispatchObservation::Complete { outcome, retained } => {
+                                assert_eq!(observed + 1, wake_reports);
+                                terminal = Some((outcome, retained.map(|view| view.registered)));
+                            }
+                            other => panic!("unexpected dispatch observation {other:?}"),
+                        }
+                    }
+                    SocketPollObservation::Table(report) => {
+                        assert_eq!(observed, wake_reports);
+                        assert_eq!((report.id, report.mask), (token, mask));
+                        assert_eq!(
+                            (report.live_before, report.live_after),
+                            (before, usize::from(kept))
+                        );
+                        assert_eq!(report.outcome, outcome);
+                        assert_eq!(report.retained, kept.then_some(Interest::Read));
+                        assert_eq!(terminal, report.outcome.map(|end| (end, report.retained)));
+                    }
+                }
+                observed += 1;
+            },
+        );
+        assert_eq!(observed, wake_reports + 1);
+        assert_eq!(connections.len(), usize::from(kept));
+        Ok(())
+    };
+    run_poll_batch(
+        cases.map(|(known_mask, _, _, _)| (token, known_mask | extra_mask)),
+        dispatch,
+    )
+    .unwrap();
+    assert!(expected.next().is_none());
+}
+
+#[test]
+fn server_loop_reports_waits_and_shutdown_in_execution_order() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum End {
+        Stop,
+        WaitError,
+        RegisterError,
+        InvalidCount,
+    }
+
+    struct LoopSocket<'a>(&'a Cell<usize>);
+
+    impl Drop for LoopSocket<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    impl Read for LoopSocket<'_> {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            unreachable!("the loop does not drive an ignored event or an abandoned suffix")
+        }
+    }
+
+    impl Write for LoopSocket<'_> {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            unreachable!("there is no queued response")
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            unreachable!("the driver does not flush")
+        }
+    }
+
+    impl ConnectionSocket for LoopSocket<'_> {
+        fn half_close(&self) -> io::Result<()> {
+            unreachable!("the loop drops each socket at shutdown")
+        }
+    }
+
+    struct LoopIo<'a> {
+        end: End,
+        waits: Cell<usize>,
+        accepts: Cell<usize>,
+        samples: Cell<usize>,
+        dropped: &'a Cell<usize>,
+        origin: u128,
+    }
+
+    const READY: [(u64, u32); 3] = [(LISTENER, EPOLL_READ), (1, 0), (u64::MAX, EPOLL_READ)];
+
+    impl<'a> ServerIo for LoopIo<'a> {
+        type Socket = LoopSocket<'a>;
+        type Event = (u64, u32);
+
+        fn stopping(&self) -> bool {
+            self.end == End::Stop && self.waits.get() == 2
+        }
+
+        fn wait(&self, storage: &mut [Self::Event; POLL_BATCH_CAP]) -> io::Result<usize> {
+            let waited = self.waits.replace(self.waits.get() + 1);
+            match (waited, self.end) {
+                (0, End::InvalidCount) => Ok(POLL_BATCH_CAP + 1),
+                (0, _) => {
+                    storage[..READY.len()].copy_from_slice(&READY);
+                    Ok(READY.len())
+                }
+                (1, End::Stop) => Ok(0),
+                (1, End::WaitError) => Err(io::ErrorKind::BrokenPipe.into()),
+                _ => unreachable!("the loop should have stopped"),
+            }
+        }
+
+        fn notice(event: &Self::Event) -> (u64, u32) {
+            *event
+        }
+
+        fn accept(&self) -> io::Result<AcceptedSocket<Self::Socket>> {
+            let accepted = self.accepts.replace(self.accepts.get() + 1);
+            let limit = if self.end == End::RegisterError { 2 } else { 1 };
+            Ok(if accepted < limit {
+                AcceptedSocket::Socket(LoopSocket(self.dropped))
+            } else {
+                AcceptedSocket::QueueDrained
+            })
+        }
+
+        fn register(&self, _: &Self::Socket, id: u64, interest: Interest) -> io::Result<()> {
+            assert_eq!(interest, Interest::Read);
+            if id == 1 {
+                Ok(())
+            } else {
+                assert!(id == 2 && self.end == End::RegisterError);
+                Err(io::ErrorKind::ConnectionRefused.into())
+            }
+        }
+
+        fn modify(&self, _: &Self::Socket, _: u64, _: Interest) -> io::Result<()> {
+            unreachable!("ignored and stale events leave the watch alone")
+        }
+
+        fn now(&self) -> u128 {
+            let sample = self.samples.replace(self.samples.get() + 1) as u128;
+            self.origin + sample * Duration::from_secs(1).as_nanos()
+        }
+    }
+
+    let credentials = core::Credentials {
+        aes_enabled: true,
+        negotiated_suite: 1,
+        split: 1,
+        inputs: Cell::new(0),
+        close_behavior: None,
+        close_calls: Cell::new(0),
+        coalesced_finished: false,
+    };
+    for (end, error) in [
+        (End::Stop, None),
+        (End::WaitError, Some(io::ErrorKind::BrokenPipe)),
+        (End::RegisterError, Some(io::ErrorKind::ConnectionRefused)),
+        (End::InvalidCount, Some(io::ErrorKind::InvalidData)),
+    ] {
+        let dropped = Cell::new(0);
+        let io = LoopIo {
+            end,
+            waits: Cell::new(0),
+            accepts: Cell::new(0),
+            samples: Cell::new(0),
+            dropped: &dropped,
+            origin: clock_now(),
+        };
+        let site = site::Site;
+        let mut storage = [(u64::MAX, EPOLL_HANGUP); POLL_BATCH_CAP];
+        let mut scratch = [0; core::MAX_PLAINTEXT];
+        let mut trace = Vec::new();
+        let mut shutdown_at = None;
+        let outcome = ServerLoop::new().run(
+            &io,
+            &site,
+            Some(&credentials),
+            &mut storage,
+            &mut scratch,
+            |event| {
+                trace.push(match event {
+                    ServerObservation::Started {
+                        entries,
+                        blob,
+                        tls_aes,
+                        sampled_at,
+                    } => {
+                        assert!(std::ptr::eq(entries, site.as_parts().0));
+                        assert!(std::ptr::eq(blob, site.as_parts().1));
+                        assert_eq!((tls_aes, sampled_at), (Some(true), io.origin));
+                        "start"
+                    }
+                    ServerObservation::WaitReady { storage, count } => {
+                        if end == End::InvalidCount {
+                            assert_eq!(count, POLL_BATCH_CAP + 1);
+                        } else {
+                            assert_eq!(storage[..READY.len()], READY);
+                            assert!(count == READY.len() || count == 0);
+                        }
+                        if count == 0 {
+                            "empty"
+                        } else {
+                            "ready"
+                        }
+                    }
+                    ServerObservation::Admission(report) => match report.change {
+                        AdmissionChange::Registered {
+                            id: 1,
+                            connection: Some(view),
+                        } => {
+                            assert_eq!((report.live_before, report.live_after), (0, 1));
+                            assert_eq!((report.next_before, report.next_after), (1, 2));
+                            assert!(view.aes_enabled && view.gate_open);
+                            assert_eq!((view.native_phase, view.registered), (0, Interest::Read));
+                            "accept"
+                        }
+                        AdmissionChange::QueueDrained => "drained",
+                        AdmissionChange::RegistrationFailed { id: 2 } => {
+                            assert_eq!((report.live_before, report.live_after), (1, 1));
+                            assert_eq!((report.next_before, report.next_after), (2, 3));
+                            "bad register"
+                        }
+                        other => panic!("unexpected admission: {other:?}"),
+                    },
+                    ServerObservation::Socket(SocketPollObservation::Wake {
+                        id: 1,
+                        mask: 0,
+                        observation: DispatchObservation::Begin { .. },
+                    }) => "begin",
+                    ServerObservation::Socket(SocketPollObservation::Wake {
+                        id: 1,
+                        mask: 0,
+                        observation:
+                            DispatchObservation::Complete {
+                                outcome: DispatchOutcome::Ignored,
+                                ..
+                            },
+                    }) => "complete",
+                    ServerObservation::Socket(SocketPollObservation::Table(report)) => {
+                        assert_eq!((report.live_before, report.live_after), (1, 1));
+                        match report.id {
+                            1 => {
+                                assert_eq!(report.outcome, Some(DispatchOutcome::Ignored));
+                                "live table"
+                            }
+                            u64::MAX => {
+                                assert_eq!(report.outcome, None);
+                                "stale table"
+                            }
+                            id => panic!("unexpected table token {id}"),
+                        }
+                    }
+                    ServerObservation::Timer(sampled_at) => {
+                        assert_eq!(
+                            sampled_at,
+                            io.origin + (io.samples.get() - 1) as u128 * 1_000_000_000
+                        );
+                        "timer"
+                    }
+                    ServerObservation::Idle(report) => {
+                        assert_eq!(report.id, 1);
+                        assert!(report.retained && !report.lingering);
+                        "idle"
+                    }
+                    ServerObservation::WaitFailed(error) => {
+                        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+                        "bad wait"
+                    }
+                    ServerObservation::StopRequested => "stop",
+                    ServerObservation::Shutdown {
+                        success,
+                        sampled_at,
+                    } => {
+                        assert_eq!(success, error.is_none());
+                        assert!(shutdown_at.replace(sampled_at).is_none());
+                        "shutdown"
+                    }
+                    ServerObservation::Dropped(report) => {
+                        assert_eq!((report.id, Some(report.sampled_at)), (1, shutdown_at));
+                        assert_eq!(dropped.get(), if end == End::RegisterError { 2 } else { 1 });
+                        "drop"
+                    }
+                    other => panic!("unexpected server observation: {other:?}"),
+                });
+            },
+        );
+        assert_eq!(outcome.err().map(|err| err.kind()), error);
+        let expected: &[&str] = match end {
+            End::Stop => &[
+                "start",
+                "ready",
+                "accept",
+                "drained",
+                "begin",
+                "complete",
+                "live table",
+                "stale table",
+                "timer",
+                "idle",
+                "empty",
+                "timer",
+                "idle",
+                "stop",
+                "shutdown",
+                "drop",
+            ],
+            End::WaitError => &[
+                "start",
+                "ready",
+                "accept",
+                "drained",
+                "begin",
+                "complete",
+                "live table",
+                "stale table",
+                "timer",
+                "idle",
+                "bad wait",
+                "shutdown",
+                "drop",
+            ],
+            End::RegisterError => &[
+                "start",
+                "ready",
+                "accept",
+                "bad register",
+                "shutdown",
+                "drop",
+            ],
+            End::InvalidCount => &["start", "ready", "shutdown"],
+        };
+        assert_eq!(trace, expected);
+    }
+}
+
+#[test]
+fn sweep_reports_each_socket_and_keeps_only_active_deadlines() {
+    let origin = clock_now();
+    let sampled_at = origin + Duration::from_secs(16).as_nanos();
+    let cases = [
+        ((1u64 << 63) | 1, Duration::from_secs(15), false, true),
+        (
+            2,
+            Duration::from_secs(15) + Duration::from_nanos(1),
+            false,
+            false,
+        ),
+        (u64::MAX - 1, Duration::from_secs(2), true, true),
+        (
+            4,
+            Duration::from_secs(2) + Duration::from_nanos(1),
+            true,
+            false,
+        ),
+    ];
+    let mut connections = cases
+        .iter()
+        .map(|&(id, elapsed, lingering, _)| (id, (sampled_at - elapsed.as_nanos(), lingering)))
+        .collect::<HashMap<_, _>>();
+    let mut visited = Vec::new();
+    sweep_idle(
+        &mut connections,
+        sampled_at,
+        |entry| *entry,
+        |report| {
+            assert!(!visited.contains(&report.id));
+            visited.push(report.id);
+            let (_, elapsed, lingering, retained) =
+                cases.iter().find(|case| case.0 == report.id).unwrap();
+            assert_eq!(report.sampled_at, sampled_at);
+            assert_eq!(report.last_activity, sampled_at - elapsed.as_nanos());
+            assert_eq!((report.lingering, report.retained), (*lingering, *retained));
+        },
+    );
+    assert_eq!(visited.len(), cases.len());
+    for (id, _, _, retained) in cases {
+        assert_eq!(connections.contains_key(&id), retained);
+    }
+
+    let later = sampled_at + Duration::from_secs(1).as_nanos();
+    visited.clear();
+    sweep_idle(
+        &mut connections,
+        later,
+        |entry| *entry,
+        |report| {
+            assert!(!visited.contains(&report.id));
+            visited.push(report.id);
+            let (_, elapsed, lingering, previously_retained) =
+                cases.iter().find(|case| case.0 == report.id).unwrap();
+            assert!(previously_retained);
+            assert_eq!(report.sampled_at, later);
+            assert_eq!(report.last_activity, sampled_at - elapsed.as_nanos());
+            assert_eq!(report.lingering, *lingering);
+            assert!(!report.retained);
+        },
+    );
+    assert_eq!(visited.len(), cases.iter().filter(|case| case.3).count());
+    assert!(connections.is_empty());
+}
+
+#[test]
+fn shutdown_reports_the_live_tokens_after_dropping_their_connections() {
+    struct ConnectionDrop<'a>(&'a Cell<bool>);
+
+    impl Drop for ConnectionDrop<'_> {
+        fn drop(&mut self) {
+            assert!(!self.0.replace(true));
+        }
+    }
+
+    let tokens = [1, (1u64 << 63) | 5, u64::MAX - 1];
+    let dropped = [Cell::new(false), Cell::new(false), Cell::new(false)];
+    let mut connections = tokens
+        .into_iter()
+        .zip(dropped.iter().map(ConnectionDrop))
+        .collect::<HashMap<_, _>>();
+    let now = clock_now();
+    let mut reported = [false; 3];
+    shutdown_live(&mut connections, now, |report| {
+        let index = tokens.iter().position(|id| *id == report.id).unwrap();
+        assert!(dropped[index].get());
+        assert!(!reported[index]);
+        assert_eq!(report.sampled_at, now);
+        reported[index] = true;
+    });
+    assert_eq!(reported, [true; 3]);
+    assert!(connections.is_empty());
+    shutdown_live(&mut connections, now, |_| {
+        unreachable!("the drained table has no live sockets")
+    });
 }
 
 #[test]
@@ -1863,11 +2861,19 @@ fn received_close_alert_is_drained_before_half_close() {
                 suite_after: Some(3),
                 gate_open_before: true,
                 gate_open_after: false,
+                native,
+                fallback_close_word: Some(24),
                 result: Ok(ReceiveStep::Progress { record, queued }),
                 spans,
             }) => {
+                assert_native_input(
+                    native,
+                    CLOSING_INPUT.len(),
+                    [CLOSING_RECORD_LEN as u32, 0, 0, 2],
+                );
                 assert_eq!(record.disposition, tls_input::Disposition::Shutdown);
                 assert_eq!(record.consumed, CLOSING_RECORD_LEN);
+                assert_eq!((record.output, record.app), (0, 0));
                 assert_eq!(*queued, CLOSE_ALERT.len());
                 assert_eq!(spans.pending_wire, &CLOSING_INPUT[CLOSING_RECORD_LEN..]);
                 assert!(spans.application.is_empty() && spans.pending_request.is_empty());
@@ -1973,12 +2979,14 @@ fn rejected_seal_leaves_the_reply_cursor_and_queue_unchanged() {
                 request: Some(REQUESTS),
                 result: Ok(Some(reply)),
                 selected: Some((RESPONSE_HEADER, RESPONSE_BODY)),
+                ..
             }) => {
                 assert_eq!(reply.consumed, CLOSING_HEAD.len());
                 selected = true;
             }
             DispatchObservation::Drive(DriveObservation::SealReply {
                 plaintext: Some(plaintext),
+                native_word: Some(0),
                 result: Err(error),
                 sent_before: 0,
                 sent_after: 0,
@@ -2073,6 +3081,8 @@ fn driver_retains_committed_receive_when_close_output_fails() {
                             suite_after: Some(3),
                             gate_open_before: true,
                             gate_open_after: false,
+                            native,
+                            fallback_close_word: Some(25),
                             result: Err(failure),
                             spans:
                                 ReceiveSpans {
@@ -2084,6 +3094,11 @@ fn driver_retains_committed_receive_when_close_output_fails() {
                                 },
                         },
                     ) => {
+                        assert_native_input(
+                            native,
+                            CLOSING_INPUT.len(),
+                            [CLOSING_RECORD_LEN as u32, 0, 0, 2],
+                        );
                         let record = failure
                             .committed
                             .expect("the input was committed before close");

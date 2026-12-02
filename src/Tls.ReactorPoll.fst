@@ -34,7 +34,7 @@ let initial_view (aes_enabled:bool) : Snapshot.iteration = {
 let initial_view_agrees (at:nat) (aes_enabled:bool)
   : Lemma (ensures Snapshot.agrees (Reactor.accepted at aes_enabled) (initial_view aes_enabled)) = ()
 
-private let read_result (transfer:Reactor.observed_transfer) : Tot Hs.io_result =
+let read_result (transfer:Reactor.observed_transfer) : Tot Hs.io_result =
   match Reactor.transfer_result transfer with | None -> Hs.Retry | Some result -> result
 
 noextract let valid_readiness_report (before:Reactor.state) (live:Snapshot.iteration)
@@ -158,7 +158,7 @@ noextract let finish_readiness
         Reactor.retained_interest (Reactor.socket before).registered outcome ==
           (if Hs.Removed? (Reactor.socket after).position then None else Some (Reactor.socket after).registered) /\
         Snapshot.wake_reports_pass wake None reports} &
-      Reactor.poll_history seen) =
+      extended:Reactor.poll_history seen{extended == Reactor.Poll history at first wake}) =
   Snapshot.agreeing_wake_reports_pass wake None reports;
   let outcome = Reactor.observe_socket_dispatch prior at ready (read_result transfer) first wake in
   (| outcome, Reactor.Poll history at first wake |)
@@ -278,14 +278,36 @@ noextract type observe_queued_write =
 noextract type observed_action (#now:nat) (#before:Reactor.state) (prior:Reactor.observations now before) =
   (at:nat{now <= at} & next:Reactor.state & step:Reactor.transition at before next &
    view:Snapshot.iteration{(Reactor.driving next || parked next) ==>
-     Snapshot.agrees (Reactor.advance prior at step) view})
+    Snapshot.agrees (Reactor.advance prior at step) view})
 
-private noextract let apply_observed_write (write:observe_queued_write)
+noextract let frames_native_action (#at:nat) (#before #after:Reactor.state)
+    (step:Reactor.transition at before after) : Tot bool =
+  match step with
+  | Reactor.HandshakeStep (Hs.SocketWrite _ _) _ _
+  | Reactor.HandshakeStep (Hs.AwaitInput _) _ _
+  | Reactor.HandshakeStep (Hs.HalfClose _ _) _ _
+  | Reactor.ApplicationStep (App.Transport (Hs.SocketWrite _ _)) _ _
+  | Reactor.ApplicationStep (App.Transport (Hs.AwaitInput _)) _ _
+  | Reactor.ApplicationStep (App.Transport (Hs.HalfClose _ _)) _ _
+  | Reactor.ApplicationStep (App.Parse _) _ _
+  | Reactor.ApplicationStep App.ParseFailed _ _
+  | Reactor.ApplicationStep App.RetireKeepAlive _ _ -> true
+  | _ -> false
+
+noextract let drops_native_action (#at:nat) (#before #after:Reactor.state)
+    (step:Reactor.transition at before after) : Tot bool =
+  match step with
+  | Reactor.ApplicationStep App.SealFailed _ _
+  | Reactor.ApplicationStep (App.RetireAndClose App.CloseFailed) _ _ -> true
+  | _ -> false
+
+noextract let apply_observed_write_report
     (#now:nat) (before:Reactor.state{Reactor.driving before}) (prior:Reactor.observations now before)
     (live:Snapshot.iteration{Snapshot.agrees prior live /\
       Driver.next_action (Snapshot.capture live) true (Some? live.reply) == Driver.WriteTls})
-  : GTot (observed_action prior) =
-  let (| at, report |) = write before prior live in
+    (at:nat{now <= at}) (report:queued_write{queued_write_matches before at live report})
+  : GTot (witness:observed_action prior{
+      let (| time, _, step, _ |) = witness in time == at /\ frames_native_action step}) =
   match report.transfer with
   | Reactor.TransferBytes data ->
       let (| next, step |) = Snapshot.advance_live_positive_write prior at live data in
@@ -298,6 +320,15 @@ private noextract let apply_observed_write (write:observe_queued_write)
       let view = if parked next then Snapshot.after_write_retry live else live in
       (| at, next, step, view |)
   | Reactor.TransferSkipped -> assert False; FStar.Pervasives.false_elim ()
+
+noextract let apply_observed_write (write:observe_queued_write)
+    (#now:nat) (before:Reactor.state{Reactor.driving before}) (prior:Reactor.observations now before)
+    (live:Snapshot.iteration{Snapshot.agrees prior live /\
+      Driver.next_action (Snapshot.capture live) true (Some? live.reply) == Driver.WriteTls})
+  : GTot (witness:observed_action prior{
+      let (| _, _, step, _ |) = witness in frames_native_action step}) =
+  let (| at, report |) = write before prior live in
+  apply_observed_write_report before prior live at report
 
 type receive_result =
   | HandshakeReceive of (option Hs.handshake_result)
@@ -318,6 +349,9 @@ type received_record = {
   closing: bool;
   completion: option Reactor.dispatch_outcome;
 }
+
+let receive_has_empty_input (result:receive_result) : Tot bool =
+  match result with | HandshakeReceive None | ApplicationReceive None -> true | _ -> false
 
 private let receive_yields (result:receive_result) : Tot bool =
   match result with
@@ -340,13 +374,13 @@ noextract let receive_stops_gate (result:receive_result) : bool =
 private let read_registration_accepted (report:received_record) : Tot bool =
   report.completion = Some (Reactor.InterestChanged Events.WatchRead)
 
-private noextract let receive_completion_matches (registered:Events.socket_interest) (report:received_record) : prop =
+private let receive_completion_matches (registered:Events.socket_interest) (report:received_record) : Tot bool =
   if receive_yields report.result then
-    if registered = Events.WatchRead then report.completion == Some Reactor.InterestUnchanged
-    else report.completion == Some (Reactor.InterestChanged Events.WatchRead) \/
-      report.completion == Some (Reactor.RegistrationFailed Events.WatchRead)
-  else if receive_fails report.result then report.completion == Some Reactor.DriveFailed
-  else report.completion == None
+    if registered = Events.WatchRead then report.completion = Some Reactor.InterestUnchanged
+    else report.completion = Some (Reactor.InterestChanged Events.WatchRead) ||
+      report.completion = Some (Reactor.RegistrationFailed Events.WatchRead)
+  else if receive_fails report.result then report.completion = Some Reactor.DriveFailed
+  else None? report.completion
 
 private noextract let receive_spans_match (report:received_record) (updated:Snapshot.iteration) : prop =
   report.phase_after == updated.native_phase /\ report.pending_wire == updated.wire /\
@@ -380,11 +414,62 @@ noextract let received_record_matches (before:Reactor.state) (live:Snapshot.iter
        receive_spans_match report (Snapshot.after_application_receive live result data registered_ok)
    | _ -> False)
 
+private let same_bytes (left right:S.seq U8.t) : Tot (matched:bool{matched ==> left == right}) =
+  if S.eq left right then (S.lemma_eq_elim left right; true) else false
+
+private noextract let check_receive_spans (report:received_record) (updated:Snapshot.iteration)
+  : Tot (matched:bool{matched ==> receive_spans_match report updated}) =
+  report.phase_after = updated.native_phase &&
+  report.suite_after = updated.suite &&
+  report.gate_open_after = updated.gate_open &&
+  report.closing = updated.closing &&
+  same_bytes report.pending_wire updated.wire &&
+  same_bytes report.pending_request updated.request &&
+  same_bytes report.output updated.queued
+
+noextract let check_received_record (before:Reactor.state) (live:Snapshot.iteration) (report:received_record)
+  : GTot (matched:bool{matched ==> received_record_matches before live report}) =
+  if report.phase_before = live.native_phase && report.suite_before = live.suite &&
+     report.gate_open_before = live.gate_open &&
+     report.gate_open_after = (report.gate_open_before && not (receive_stops_gate report.result)) &&
+     receive_completion_matches live.registered report then
+    let registered_ok = read_registration_accepted report in
+    match before, report.result with
+    | Reactor.Handshaking _, HandshakeReceive result ->
+        if Snapshot.valid_handshake_report live result && same_bytes report.application S.empty &&
+           S.length report.output = Snapshot.handshake_emitted result then
+          check_receive_spans report (Snapshot.after_handshake_receive live result report.output registered_ok)
+        else false
+    | Reactor.Established _, ApplicationReceive result ->
+        let data = application_observation report result in
+        let delivered = match result with | Some (App.Delivered _ _) -> true | _ -> false in
+        if Snapshot.valid_receive_report live result &&
+           (delivered || same_bytes report.application S.empty) &&
+           S.length data = Snapshot.receive_observed_length result then
+          check_receive_spans report (Snapshot.after_application_receive live result data registered_ok)
+        else false
+    | _, _ -> false
+  else false
+
 noextract type observe_receive =
   #now:nat -> before:Reactor.state{Reactor.driving before} -> prior:Reactor.observations now before ->
   live:Snapshot.iteration{Snapshot.agrees prior live /\ live.gate_open /\
     Driver.next_action (Snapshot.capture live) true (Some? live.reply) == Driver.ReceiveTls} ->
   GTot (at:nat{now <= at} & report:received_record{received_record_matches before live report})
+
+noextract let step_matches_receive (#at:nat) (#before #after:Reactor.state)
+    (step:Reactor.transition at before after) (report:received_record) : prop =
+  let registered_ok = read_registration_accepted report in
+  match step with
+  | Reactor.HandshakeStep event _ data ->
+      (match report.result with
+       | HandshakeReceive result -> event == Snapshot.handshake_receive_event result registered_ok /\ data == report.output
+       | _ -> False)
+  | Reactor.ApplicationStep event _ data ->
+      (match report.result with
+       | ApplicationReceive result -> event == Snapshot.application_receive_event result registered_ok /\
+           data == application_observation report result
+       | _ -> False)
 
 noextract let apply_observed_receive
     (#now:nat) (before:Reactor.state{Reactor.driving before}) (prior:Reactor.observations now before)
@@ -393,7 +478,8 @@ noextract let apply_observed_receive
     (at:nat{now <= at}) (report:received_record{received_record_matches before live report})
   : GTot (witness:observed_action prior{
       let (| observed_at, next, step, view |) = witness in
-      observed_at == at /\ receive_spans_match report view /\
+      observed_at == at /\ receive_spans_match report view /\ step_matches_receive step report /\
+      frames_native_action step == receive_has_empty_input report.result /\
       ((report.completion == None) <==> Reactor.driving next) /\
       (S.length report.output > 0 ==> Reactor.driving next /\ Reactor.action next == Driver.WriteTls) /\
       Reactor.receive_gate_open (Reactor.advance prior observed_at step) ==
@@ -512,6 +598,7 @@ noextract let apply_observed_http_parse
   : GTot (witness:observed_action prior{
       let (| observed_at, next, step, view |) = witness in
       observed_at == at /\ view == Snapshot.after_http_parse live (parsed_selection report.parse_result) /\
+      frames_native_action step /\
       Reactor.written_wire (Reactor.advance prior observed_at step) == Reactor.written_wire prior /\
       (match report.parse_result with
        | HttpRejected | HttpIncompleteAtCapacity -> (Reactor.socket next).position == Hs.Removed
@@ -534,11 +621,18 @@ noextract let apply_observed_http_parse
 
 type staged_response = {
   plaintext: option (S.seq U8.t);
+  seal_word: option U32.t;
   seal_ok: bool;
   sent_before: nat;
   sent_after: nat;
   output: S.seq U8.t;
 }
+
+private let seal_word_matches (count:nat) (report:staged_response) : Tot bool =
+  match report.seal_word with
+  | None -> false
+  | Some written ->
+      report.seal_ok = (U32.v written = count + 22)
 
 noextract let staged_response_matches (live:Snapshot.iteration) (report:staged_response) : prop =
   match live.reply with
@@ -547,10 +641,23 @@ noextract let staged_response_matches (live:Snapshot.iteration) (report:staged_r
       let remaining = Snapshot.response_remaining live in
       let count = if remaining <= 16384 then remaining else 16384 in
       let expected = S.slice (S.append reply.header reply.body) live.sent (live.sent + count) in
-      report.plaintext == Some expected /\ report.sent_before == live.sent /\
+      seal_word_matches count report /\ report.plaintext == Some expected /\ report.sent_before == live.sent /\
       (if report.seal_ok then
          report.sent_after == live.sent + count /\ S.length report.output == count + 22
        else report.sent_after == live.sent /\ report.output == live.queued)
+
+noextract let check_staged_response (live:Snapshot.iteration) (report:staged_response)
+  : Tot (matched:bool{matched ==> staged_response_matches live report}) =
+  match live.reply, report.plaintext with
+  | Some reply, Some plaintext ->
+      let remaining = Snapshot.response_remaining live in
+      let count = if remaining <= 16384 then remaining else 16384 in
+      let expected = S.slice (S.append reply.Snapshot.header reply.Snapshot.body) live.sent (live.sent + count) in
+      seal_word_matches count report && same_bytes plaintext expected && report.sent_before = live.sent &&
+      (if report.seal_ok then
+         report.sent_after = live.sent + count && S.length report.output = count + 22
+       else report.sent_after = live.sent && same_bytes report.output live.queued)
+  | _, _ -> false
 
 noextract type observe_response_seal =
   #now:nat -> before:Reactor.state{Reactor.driving before} -> prior:Reactor.observations now before ->
@@ -558,6 +665,44 @@ noextract type observe_response_seal =
     Driver.next_action (Snapshot.capture live) true (Some? live.reply) == Driver.Respond /\
     0 < Snapshot.response_remaining live} ->
   GTot (at:nat{now <= at} & report:staged_response{staged_response_matches live report})
+
+noextract let step_matches_seal (#at:nat) (#before #after:Reactor.state)
+    (step:Reactor.transition at before after) (report:staged_response) : prop =
+  match step with | Reactor.ApplicationStep App.Seal _ data -> data == report.output | _ -> False
+
+noextract let apply_observed_response_seal_report
+    (#now:nat) (before:Reactor.state{Reactor.driving before}) (prior:Reactor.observations now before)
+    (live:Snapshot.iteration{Snapshot.agrees prior live /\
+      Driver.next_action (Snapshot.capture live) true (Some? live.reply) == Driver.Respond /\
+      0 < Snapshot.response_remaining live})
+    (at:nat{now <= at}) (report:staged_response{staged_response_matches live report})
+  : GTot (witness:observed_action prior{
+      let (| time, next, step, view |) = witness in
+      time == at /\ (Reactor.driving next <==> report.seal_ok) /\
+      (if report.seal_ok then
+        Reactor.action next == Driver.WriteTls /\ view.reply == live.reply /\
+        step_matches_seal step report /\
+        (let remaining = Snapshot.response_remaining live in
+         let count = if remaining <= 16384 then remaining else 16384 in
+         view.sent == live.sent + count /\ S.length view.queued == count + 22)
+      else drops_native_action step /\ (Reactor.socket next).position == Hs.Removed /\ view == live)}) =
+  response_action_requires_application before prior live;
+  Snapshot.capture_agrees prior live;
+  let Reactor.Established connection = before in
+  let Some selected = live.reply in
+  let plaintext = Snapshot.response_chunk_for_snapshot #now #connection prior live selected in
+  assert (report.plaintext == Some plaintext);
+  if report.seal_ok then (
+    let (| next, step |) = Reactor.observe_live_seal #now #connection prior at plaintext report.output in
+    Snapshot.sealed_snapshot_agrees prior at live (S.length plaintext) report.output step;
+    let view = Snapshot.after_successful_seal live (S.length plaintext) report.output in
+    assert (view.sent == report.sent_after /\ view.queued == report.output);
+    Snapshot.capture_agrees (Reactor.advance prior at step) view;
+    (| at, Reactor.Established next, step, view |)
+  ) else (
+    let (| next, step, _ |) = finish_application_failure #now #connection prior at live Driver.Respond in
+    (| at, Reactor.Established next, step, live |)
+  )
 
 noextract let apply_observed_response_seal (seal:observe_response_seal)
     (#now:nat) (before:Reactor.state{Reactor.driving before}) (prior:Reactor.observations now before)
@@ -572,24 +717,8 @@ noextract let apply_observed_response_seal (seal:observe_response_seal)
          let count = if remaining <= 16384 then remaining else 16384 in
          view.sent == live.sent + count /\ S.length view.queued == count + 22)
       else (Reactor.socket next).position == Hs.Removed /\ view == live}) =
-  response_action_requires_application before prior live;
-  Snapshot.capture_agrees prior live;
-  let Reactor.Established connection = before in
-  let Some selected = live.reply in
-  let plaintext = Snapshot.response_chunk_for_snapshot #now #connection prior live selected in
   let (| at, report |) = seal before prior live in
-  assert (report.plaintext == Some plaintext);
-  if report.seal_ok then (
-    let (| next, step |) = Reactor.observe_live_seal #now #connection prior at plaintext report.output in
-    Snapshot.sealed_snapshot_agrees prior at live (S.length plaintext) report.output step;
-    let view = Snapshot.after_successful_seal live (S.length plaintext) report.output in
-    assert (view.sent == report.sent_after /\ view.queued == report.output);
-    Snapshot.capture_agrees (Reactor.advance prior at step) view;
-    (| at, Reactor.Established next, step, view |)
-  ) else (
-    let (| next, step, _ |) = finish_application_failure #now #connection prior at live Driver.Respond in
-    (| at, Reactor.Established next, step, live |)
-  )
+  apply_observed_response_seal_report before prior live at report
 
 let half_close_outcome (registered:Events.socket_interest) (shutdown_ok registered_ok:bool)
   : Tot Reactor.dispatch_outcome =
@@ -700,11 +829,109 @@ noextract let retired_reply_matches (live:Snapshot.iteration) (report:retired_re
        | RetiredClose output -> reply.close /\ report.pending_request == live.request /\
            report.completion == (if Some? output then None else Some Reactor.DriveFailed))
 
+noextract let check_retired_reply (live:Snapshot.iteration) (report:retired_reply)
+  : Tot (matched:bool{matched ==> retired_reply_matches live report}) =
+  match live.reply with
+  | None -> false
+  | Some reply ->
+      let length = S.length live.request in
+      if reply.consumed <= length && report.consumed = reply.consumed &&
+         report.sent_after = 0 && not report.reply_active then
+        match report.retirement with
+        | RetiredKeepAlive ->
+            not reply.close && None? report.completion &&
+            same_bytes report.pending_request (S.slice live.request reply.consumed length)
+        | RetiredClose output ->
+            reply.close && same_bytes report.pending_request live.request &&
+            report.completion = (if Some? output then None else Some Reactor.DriveFailed)
+      else false
+
+type retirement_status =
+  | RetirementPending
+  | RetirementFailed
+  | KeptAlive
+  | ClosingResponse
+
+type close_observation = {
+  close_word: option U32.t;
+  returned_length: option nat;
+  close_output: S.seq U8.t;
+}
+
+let valid_close_word (plaintext:bool) (written:U32.t) : Tot bool =
+  if plaintext then written = 7ul else written = 0ul || written = 24ul
+
+(* A close observation is present on a TLS retirement even when the native
+   call failed or succeeded with zero output. *)
+type retirement_callback = {
+  retired_consumed: nat;
+  pending_after: S.seq U8.t;
+  cursor_after: nat;
+  active_after: bool;
+  status: retirement_status;
+  close_report: option close_observation;
+}
+
+private let reported_retirement (sample:retirement_callback) (retirement:retirement_result) : prop =
+  match sample.status, sample.close_report, retirement with
+  | KeptAlive, None, RetiredKeepAlive -> True
+  | ClosingResponse, Some close, RetiredClose output ->
+      (match close.close_word, close.returned_length, output with
+       | Some word, None, None -> not (valid_close_word false word) /\ S.length close.close_output == 0
+       | Some word, Some length, Some bytes ->
+           valid_close_word false word /\ U32.v word == length /\
+           length == S.length close.close_output /\ bytes == close.close_output
+       | _, _, _ -> False)
+  | _, _, _ -> False
+
+noextract let retirement_from_callback (sample:retirement_callback)
+  : Tot (result:option retired_reply{
+      match result with
+      | None -> True
+      | Some report ->
+          report.consumed == sample.retired_consumed /\ report.pending_request == sample.pending_after /\
+          report.sent_after == sample.cursor_after /\ report.reply_active == sample.active_after /\
+          reported_retirement sample report.retirement}) =
+  let disposition : parsed:option retirement_result{
+    match parsed with | None -> True | Some retirement -> reported_retirement sample retirement} =
+    match sample.status, sample.close_report with
+    | KeptAlive, None -> Some RetiredKeepAlive
+    | ClosingResponse, Some {close_word = Some word; returned_length; close_output} ->
+        let size = S.length close_output in
+        (match returned_length with
+         | None -> if size = 0 && not (valid_close_word false word) then Some (RetiredClose None) else None
+         | Some length ->
+             if U32.v word = length && length = size && valid_close_word false word then
+               Some (RetiredClose (Some close_output))
+             else None)
+    | _, _ -> None in
+  match disposition with
+  | None -> None
+  | Some retirement ->
+      let completion =
+        match retirement with | RetiredClose None -> Some Reactor.DriveFailed | _ -> None in
+      Some {consumed = sample.retired_consumed; pending_request = sample.pending_after;
+        sent_after = sample.cursor_after; reply_active = sample.active_after; retirement; completion}
+
+noextract let retirement_callback_agrees (live:Snapshot.iteration) (sample:retirement_callback) : prop =
+  match retirement_from_callback sample with
+  | None -> False
+  | Some decoded -> retired_reply_matches live decoded
+
 noextract type observe_retirement =
   #now:nat -> before:Reactor.state{Reactor.driving before} -> prior:Reactor.observations now before ->
   live:Snapshot.iteration{Snapshot.agrees prior live /\ Snapshot.response_remaining live == 0 /\
     Driver.next_action (Snapshot.capture live) true (Some? live.reply) == Driver.Respond} ->
   GTot (at:nat{now <= at} & report:retired_reply{retired_reply_matches live report})
+
+noextract let step_matches_close (#at:nat) (#before #after:Reactor.state)
+    (step:Reactor.transition at before after) (report:retired_reply) : prop =
+  match step with
+  | Reactor.ApplicationStep event _ data ->
+      (match report.retirement with
+       | RetiredClose (Some output) -> event == Snapshot.local_close_event (Some output) /\ data == output
+       | _ -> False)
+  | _ -> False
 
 noextract let apply_observed_retirement
     (#now:nat) (before:Reactor.state{Reactor.driving before}) (prior:Reactor.observations now before)
@@ -716,10 +943,11 @@ noextract let apply_observed_retirement
       observed_at == at /\ view.request == report.pending_request /\ view.reply == None /\ view.sent == 0 /\
       Reactor.written_wire (Reactor.advance prior observed_at step) == Reactor.written_wire prior /\
       (match report.retirement with
-       | RetiredKeepAlive -> Reactor.driving next /\ not view.closing /\
+       | RetiredKeepAlive -> frames_native_action step /\ Reactor.driving next /\ not view.closing /\
            Reactor.action next == (if S.length view.request = 0 then Driver.ReceiveTls else Driver.ParseRequest)
-       | RetiredClose None -> (Reactor.socket next).position == Hs.Removed /\ view.queued == S.empty
+       | RetiredClose None -> drops_native_action step /\ (Reactor.socket next).position == Hs.Removed /\ view.queued == S.empty
        | RetiredClose (Some output) -> Reactor.driving next /\ view.closing /\ view.queued == output /\
+           step_matches_close step report /\
            Reactor.action next == (if S.length output = 0 then Driver.Linger else Driver.WriteTls))}) =
   response_action_requires_application before prior live;
   Snapshot.capture_agrees prior live;
@@ -776,6 +1004,7 @@ noextract let apply_observed_half_close
   : GTot (witness:observed_action prior{
       let (| observed_at, next, step, view |) = witness in
       observed_at == at /\ (Reactor.socket next).last_activity == report.last_activity /\
+      frames_native_action step /\
       Reactor.written_wire (Reactor.advance prior observed_at step) == Reactor.written_wire prior /\
       (match Reactor.retained_interest live.registered report.completion with
        | None -> (Reactor.socket next).position == Hs.Removed
@@ -904,7 +1133,8 @@ noextract let apply_lifetime_event
     (#earlier:nat) (#before:Reactor.state{parked before})
     (#prior:Reactor.observations earlier before) (history:Reactor.poll_history prior) (at:nat{earlier <= at})
     (live:Snapshot.iteration{Snapshot.agrees prior live}) (stop:bool)
-  : GTot (after:Reactor.state{(Reactor.socket after).position == lifetime_position before at stop} &
+  : GTot (after:Reactor.state{not (Reactor.driving after) /\
+        (Reactor.socket after).position == lifetime_position before at stop} &
       step:Reactor.transition at before after{
         Reactor.transport_event step == Some (lifetime_event stop) /\
         Reactor.observation_bytes step == S.empty /\
@@ -912,7 +1142,8 @@ noextract let apply_lifetime_event
         (let seen = Reactor.advance prior at step in
          Snapshot.agrees seen live /\ Reactor.written_wire seen == Reactor.written_wire prior /\
          Reactor.discarded_wire seen == Reactor.discarded_wire prior)} &
-      Reactor.poll_history (Reactor.advance prior at step)) =
+      extended:Reactor.poll_history (Reactor.advance prior at step){
+        extended == Reactor.Poll history at step (Reactor.Parked ())}) =
   let event = lifetime_event stop in
   match prior with
   | Reactor.HandshakeHistory trace _ ->
@@ -949,7 +1180,8 @@ noextract let accept_registered_tls
       (initial:boundary_view{initial == observed /\ boundary_agrees (Reactor.accepted at aes_enabled) initial /\
         State.stored_trlen native == 0 /\
         S.index native (U32.v State.o_aesok) == (if aes_enabled then 1uy else 0uy)} &
-       Reactor.poll_history (Reactor.accepted at aes_enabled))) =
+       accepted:Reactor.poll_history (Reactor.accepted at aes_enabled){
+         accepted == Reactor.Accept at aes_enabled})) =
   Events.connection_ids_are_fresh reserved;
   initial_view_agrees at aes_enabled;
   let zeroes = S.create 512 0uy in

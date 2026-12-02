@@ -1,20 +1,20 @@
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::ops::ControlFlow;
-use std::time::Instant;
 
 use crate::connection_events::{
-    dispatch_registered_socket, drive_socket_read, drive_tls_write, live_after_idle, run_drive,
-    start_linger, DispatchOutcome, DriveAction, DriveProgress, DriveSnapshot, Interest,
-    SocketReady,
+    clock_now, dispatch_live_socket, dispatch_registered_socket, drive_socket_read,
+    drive_tls_write, run_drive, start_linger, ClockTime, DispatchOutcome, DriveAction,
+    DriveProgress, DriveSnapshot, Interest, SocketDispatchReport, SocketReady,
 };
 use crate::core::{self, Credentials, TlsState, HEADER_CAP, MAX_PLAINTEXT};
 use crate::site::Site;
 use crate::socket_io::{
     parse_request_step, process_tls_input, read_lingering, retire_reply, write_response_once,
-    ParseFailure, ReadObservation, ReceiveFailure, ReceiveSpans, ReceiveStep, Reply, Retirement,
-    TlsOutput, Transfer, WriteObservation, LINGER_READ_CAP,
+    NativeHttpReport, ParseFailure, ReadObservation, ReceiveFailure, ReceiveSpans, ReceiveStep,
+    Reply, Retirement, TlsOutput, Transfer, WriteObservation, LINGER_READ_CAP,
 };
-use crate::tls_input::{RECORD_INPUT_CAP, RECORD_OUTPUT_CAP, REQUEST_CAP};
+use crate::tls_input::{NativeInputReport, RECORD_INPUT_CAP, RECORD_OUTPUT_CAP, REQUEST_CAP};
 
 pub trait ConnectionSocket: Read + Write {
     fn half_close(&self) -> io::Result<()>;
@@ -35,7 +35,7 @@ pub struct TlsIteration<'a> {
     pub suite: Option<u8>,
     pub gate_open: bool,
     pub registered: Interest,
-    pub last_activity: Instant,
+    pub last_activity: ClockTime,
     pub lingering: bool,
     pub wire: Option<&'a [u8]>,
     pub request: Option<&'a [u8]>,
@@ -62,6 +62,52 @@ pub enum DispatchObservation<'a> {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)] // The verification caller inspects the stream for a token.
+pub enum SocketPollObservation<'a> {
+    Wake {
+        id: u64,
+        mask: u32,
+        observation: DispatchObservation<'a>,
+    },
+    Table(SocketDispatchReport),
+}
+
+#[derive(Debug)]
+#[allow(dead_code)] // The verification caller reads the close result and bytes.
+pub struct CloseObservation<'a> {
+    pub native_word: Option<u32>,
+    pub result: &'a io::Result<usize>,
+    pub output: &'a [u8],
+}
+
+pub fn dispatch_observed_socket<S: ConnectionSocket>(
+    connections: &mut HashMap<u64, Box<Connection<'_, S>>>,
+    id: u64,
+    mask: u32,
+    site: &Site,
+    scratch: &mut [u8; MAX_PLAINTEXT],
+    register: impl FnOnce(&S, Interest) -> io::Result<()>,
+    mut observe: impl FnMut(SocketPollObservation<'_>),
+) {
+    let report = dispatch_live_socket(
+        connections,
+        id,
+        mask,
+        |connection| connection.interest,
+        |connection, ready| {
+            connection.dispatch_observed(ready, site, scratch, register, |observation| {
+                observe(SocketPollObservation::Wake {
+                    id,
+                    mask,
+                    observation,
+                });
+            })
+        },
+    );
+    observe(SocketPollObservation::Table(report));
+}
+
+#[derive(Debug)]
 #[allow(dead_code)] // The verification caller inspects the payloads.
 pub enum DriveObservation<'a> {
     Iteration {
@@ -72,11 +118,11 @@ pub enum DriveObservation<'a> {
     Read {
         target: ReadTarget,
         read: ReadObservation<'a>,
-        last_activity: Instant,
+        last_activity: ClockTime,
     },
     WriteTls {
         write: WriteObservation<'a>,
-        last_activity: Instant,
+        last_activity: ClockTime,
     },
     ReceiveTls {
         phase_before: u8,
@@ -85,16 +131,20 @@ pub enum DriveObservation<'a> {
         suite_after: Option<u8>,
         gate_open_before: bool,
         gate_open_after: bool,
+        native: Option<NativeInputReport>,
+        fallback_close_word: Option<u32>,
         result: &'a Result<ReceiveStep, ReceiveFailure>,
         spans: ReceiveSpans<'a>,
     },
     ParseRequest {
         request: Option<&'a [u8]>,
+        native: Option<NativeHttpReport>,
         result: &'a Result<Option<Reply>, ParseFailure>,
         selected: Option<(&'a [u8], &'a [u8])>,
     },
     SealReply {
         plaintext: Option<&'a [u8]>,
+        native_word: Option<u32>,
         result: &'a io::Result<()>,
         sent_before: usize,
         sent_after: usize,
@@ -106,15 +156,12 @@ pub enum DriveObservation<'a> {
         pending_request: &'a [u8],
         sent_after: usize,
         reply_active: bool,
-    },
-    QueueClose {
-        result: &'a io::Result<usize>,
-        output: &'a [u8],
+        close: Option<CloseObservation<'a>>,
     },
     HalfClose {
         result: &'a io::Result<Interest>,
         lingering: bool,
-        last_activity: Instant,
+        last_activity: ClockTime,
     },
 }
 
@@ -136,11 +183,45 @@ impl<'cred> TlsIo<'cred> {
             output: TlsOutput::default(),
         }
     }
+
+    fn stage_reply(
+        &mut self,
+        scratch: &mut [u8; MAX_PLAINTEXT],
+        head: &[u8],
+        body: &[u8],
+        sent: &mut usize,
+        observe: &mut impl FnMut(DriveObservation<'_>),
+    ) -> io::Result<()> {
+        let state = &mut self.state;
+        let sent_before = *sent;
+        let mut sealed_len = None;
+        let mut native_word = None;
+        let result = self.output.stage_application(
+            &mut self.tx,
+            scratch,
+            head,
+            body,
+            sent,
+            |plain, wire| {
+                sealed_len = Some(plain.len());
+                state.seal(plain, wire, &mut native_word)
+            },
+        );
+        observe(DriveObservation::SealReply {
+            plaintext: sealed_len.map(|len| &scratch[..len]),
+            native_word,
+            result: &result,
+            sent_before,
+            sent_after: *sent,
+            output: self.output.pending_bytes(&self.tx),
+        });
+        result
+    }
 }
 
 pub struct Connection<'cred, S> {
     pub socket: S,
-    last: Instant,
+    last: ClockTime,
     request: [u8; REQUEST_CAP],
     request_len: usize,
     header: [u8; HEADER_CAP],
@@ -155,7 +236,7 @@ impl<'cred, S: ConnectionSocket> Connection<'cred, S> {
     pub fn new(socket: S, credentials: Option<&'cred Credentials>) -> Self {
         Self {
             socket,
-            last: Instant::now(),
+            last: clock_now(),
             request: [0; REQUEST_CAP],
             request_len: 0,
             header: [0; HEADER_CAP],
@@ -169,7 +250,7 @@ impl<'cred, S: ConnectionSocket> Connection<'cred, S> {
 
     fn linger(&mut self, observe: &mut impl FnMut(DriveObservation<'_>)) -> io::Result<Interest> {
         let socket = &self.socket;
-        let result = start_linger(&mut self.lingering, &mut self.last, Instant::now, || {
+        let result = start_linger(&mut self.lingering, &mut self.last, clock_now, || {
             socket.half_close()
         });
         observe(DriveObservation::HalfClose {
@@ -203,6 +284,26 @@ impl<'cred, S: ConnectionSocket> Connection<'cred, S> {
         })
     }
 
+    pub fn tls_boundary<'a>(&'a self, site: &'a Site) -> Option<TlsIteration<'a>> {
+        self.tls_view(site, false)
+    }
+
+    fn capture_drive_snapshot(&self, parse_pending: bool) -> io::Result<DriveSnapshot> {
+        let progress = DriveProgress::capture(
+            self.request_len,
+            parse_pending,
+            self.reply.as_ref(),
+            self.sent,
+            self.tls.as_ref().map(|tls| (tls.rx_len, &tls.output)),
+        )?;
+        Ok(DriveSnapshot {
+            progress,
+            tls_enabled: self.tls.is_some(),
+            reply_active: self.reply.is_some(),
+        })
+    }
+
+    #[cfg(test)]
     pub fn dispatch(
         &mut self,
         ready: SocketReady,
@@ -223,7 +324,7 @@ impl<'cred, S: ConnectionSocket> Connection<'cred, S> {
     ) -> DispatchOutcome {
         observe(DispatchObservation::Begin {
             ready,
-            tls: self.tls_view(site, false),
+            tls: self.tls_boundary(site),
         });
         let outcome = dispatch_registered_socket(
             self,
@@ -239,7 +340,7 @@ impl<'cred, S: ConnectionSocket> Connection<'cred, S> {
         let retained = if outcome.removes_connection() {
             None
         } else {
-            self.tls_view(site, false)
+            self.tls_boundary(site)
         };
         observe(DispatchObservation::Complete { outcome, retained });
         outcome
@@ -281,7 +382,7 @@ impl<'cred, S: ConnectionSocket> Connection<'cred, S> {
                 .as_mut()
                 .map(|tls| (&mut tls.rx[..], &mut tls.rx_len)),
             &mut self.last,
-            Instant::now,
+            clock_now,
             |free| socket.read(free),
         );
         let (target, buffer, filled) = if let Some(tls) = &self.tls {
@@ -299,20 +400,7 @@ impl<'cred, S: ConnectionSocket> Connection<'cred, S> {
         let parse_pending = self.request_len != 0;
         run_drive(
             &mut (self, parse_pending),
-            |(connection, parse_pending)| {
-                let progress = DriveProgress::capture(
-                    connection.request_len,
-                    *parse_pending,
-                    connection.reply.as_ref(),
-                    connection.sent,
-                    connection.tls.as_ref().map(|tls| (tls.rx_len, &tls.output)),
-                )?;
-                Ok(DriveSnapshot {
-                    progress,
-                    tls_enabled: connection.tls.is_some(),
-                    reply_active: connection.reply.is_some(),
-                })
-            },
+            |(connection, parse_pending)| connection.capture_drive_snapshot(*parse_pending),
             |(connection, parse_pending), snapshot, action| {
                 if let Some(tls) = connection.tls_view(site, *parse_pending) {
                     observe(DriveObservation::Iteration {
@@ -343,7 +431,7 @@ impl<'cred, S: ConnectionSocket> Connection<'cred, S> {
                     &mut tls.output,
                     &tls.tx,
                     &mut self.last,
-                    Instant::now,
+                    clock_now,
                     |pending| socket.write(pending),
                 );
                 observe(DriveObservation::WriteTls {
@@ -359,138 +447,158 @@ impl<'cred, S: ConnectionSocket> Connection<'cred, S> {
                 }
             }
             DriveAction::Linger => return self.linger(observe).map(ControlFlow::Break),
-            DriveAction::Respond => {
-                let reply = self.reply.as_ref().ok_or(io::ErrorKind::InvalidData)?;
-                let (head, body) = reply.remaining(&self.header, site.as_parts().1, self.sent)?;
-                if head.is_empty() && body.is_empty() {
-                    let consumed = reply.consumed;
-                    let output = self.tls.as_ref().map(|tls| &tls.output);
-                    let result = retire_reply(
-                        &mut self.reply,
-                        &mut self.sent,
-                        &mut self.request,
-                        &mut self.request_len,
-                        output,
-                    );
-                    observe(DriveObservation::RetireReply {
-                        consumed,
-                        result: &result,
-                        pending_request: self.request.get(..self.request_len).unwrap_or_default(),
-                        sent_after: self.sent,
-                        reply_active: self.reply.is_some(),
-                    });
-                    match result? {
-                        Retirement::Pending => return Err(io::ErrorKind::InvalidData.into()),
-                        Retirement::KeepAlive => *parse_pending = self.request_len != 0,
-                        Retirement::Close => {
-                            *parse_pending = false;
-                            if let Some(tls) = &mut self.tls {
-                                let result = tls
-                                    .output
-                                    .stage_close(&mut tls.tx, |wire| tls.state.close(wire));
-                                observe(DriveObservation::QueueClose {
-                                    result: &result,
-                                    output: tls.output.pending_bytes(&tls.tx),
-                                });
-                                result?;
-                            } else {
-                                return self.linger(observe).map(ControlFlow::Break);
-                            }
-                        }
-                    }
-                    return Ok(ControlFlow::Continue(()));
-                }
-                if let Some(tls) = &mut self.tls {
-                    let state = &mut tls.state;
-                    let sent_before = self.sent;
-                    let mut sealed_len = None;
-                    let result = tls.output.stage_application(
-                        &mut tls.tx,
-                        scratch,
-                        head,
-                        body,
-                        &mut self.sent,
-                        |plain, wire| {
-                            sealed_len = Some(plain.len());
-                            state.seal(plain, wire)
-                        },
-                    );
-                    observe(DriveObservation::SealReply {
-                        plaintext: sealed_len.map(|len| &scratch[..len]),
-                        result: &result,
-                        sent_before,
-                        sent_after: self.sent,
-                        output: tls.output.pending_bytes(&tls.tx),
-                    });
-                    result?;
-                } else {
-                    let socket = &mut self.socket;
-                    if !write_response_once(head, body, &mut self.sent, |parts| {
-                        socket.write_vectored(parts)
-                    })? {
-                        return Ok(ControlFlow::Break(Interest::Write));
-                    }
-                    self.last = Instant::now();
-                }
-            }
-            DriveAction::ParseRequest => {
-                let result =
-                    parse_request_step(&self.request, self.request_len, parse_pending, |input| {
-                        core::request(input, site, &mut self.header)
-                    });
-                let selected = result
-                    .as_ref()
-                    .ok()
-                    .and_then(Option::as_ref)
-                    .and_then(|reply| reply.remaining(&self.header, site.as_parts().1, 0).ok());
-                observe(DriveObservation::ParseRequest {
-                    request: self.request.get(..self.request_len),
-                    result: &result,
-                    selected,
-                });
-                self.reply = result?;
-            }
-            DriveAction::ReceiveTls => {
-                let tls = self.tls.as_mut().ok_or(io::ErrorKind::InvalidData)?;
-                let phase_before = tls.state.phase();
-                let suite_before = tls.state.cipher_suite();
-                let gate_open_before = tls.state.receive_gate_open();
-                let request_before = self.request_len;
-                let result = process_tls_input(
-                    (&mut tls.rx[..], &mut tls.rx_len),
-                    (&mut self.request, &mut self.request_len),
-                    (&mut tls.tx, &mut tls.output),
-                    &mut tls.state,
-                    TlsState::input,
-                    TlsState::close,
-                );
-                observe(DriveObservation::ReceiveTls {
-                    phase_before,
-                    phase_after: tls.state.phase(),
-                    suite_before,
-                    suite_after: tls.state.cipher_suite(),
-                    gate_open_before,
-                    gate_open_after: tls.state.receive_gate_open(),
-                    result: &result,
-                    spans: ReceiveSpans::capture(
-                        (&tls.rx[..], tls.rx_len),
-                        (&self.request, request_before, self.request_len),
-                        (&tls.tx, &tls.output),
-                    ),
-                });
-                match result? {
-                    ReceiveStep::EmptyInput | ReceiveStep::NeedMore => {
-                        return Ok(ControlFlow::Break(Interest::Read));
-                    }
-                    ReceiveStep::Progress { record, .. } => *parse_pending = record.app != 0,
-                }
-            }
+            DriveAction::Respond => return self.respond(site, scratch, parse_pending, observe),
+            DriveAction::ParseRequest => self.parse_request(site, parse_pending, observe)?,
+            DriveAction::ReceiveTls => return self.receive_tls(parse_pending, observe),
             DriveAction::WaitRead => return Ok(ControlFlow::Break(Interest::Read)),
         }
         Ok(ControlFlow::Continue(()))
     }
 
-    pub fn live_at(&self, now: Instant) -> bool {
-        live_after_idle(self.lingering, now.duration_since(self.last))
+    fn respond(
+        &mut self,
+        site: &Site,
+        scratch: &mut [u8; MAX_PLAINTEXT],
+        parse_pending: &mut bool,
+        observe: &mut impl FnMut(DriveObservation<'_>),
+    ) -> io::Result<ControlFlow<Interest>> {
+        let reply = self.reply.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+        let (head, body) = reply.remaining(&self.header, site.as_parts().1, self.sent)?;
+        if head.is_empty() && body.is_empty() {
+            let consumed = reply.consumed;
+            let output = self.tls.as_ref().map(|tls| &tls.output);
+            let result = retire_reply(
+                &mut self.reply,
+                &mut self.sent,
+                &mut self.request,
+                &mut self.request_len,
+                output,
+            );
+            let mut close_word = None;
+            let close_result = match (&result, self.tls.as_mut()) {
+                (Ok(Retirement::Close), Some(tls)) => Some(
+                    tls.output
+                        .stage_close(&mut tls.tx, |wire| tls.state.close(wire, &mut close_word)),
+                ),
+                _ => None,
+            };
+            let close = close_result
+                .as_ref()
+                .zip(self.tls.as_ref())
+                .map(|(result, tls)| CloseObservation {
+                    native_word: close_word,
+                    result,
+                    output: tls.output.pending_bytes(&tls.tx),
+                });
+            observe(DriveObservation::RetireReply {
+                consumed,
+                result: &result,
+                pending_request: self.request.get(..self.request_len).unwrap_or_default(),
+                sent_after: self.sent,
+                reply_active: self.reply.is_some(),
+                close,
+            });
+            match result? {
+                Retirement::Pending => return Err(io::ErrorKind::InvalidData.into()),
+                Retirement::KeepAlive => *parse_pending = self.request_len != 0,
+                Retirement::Close => {
+                    *parse_pending = false;
+                    if let Some(result) = close_result {
+                        result?;
+                    } else {
+                        return self.linger(observe).map(ControlFlow::Break);
+                    }
+                }
+            }
+            return Ok(ControlFlow::Continue(()));
+        }
+        if let Some(tls) = &mut self.tls {
+            tls.stage_reply(scratch, head, body, &mut self.sent, observe)?;
+        } else {
+            let socket = &mut self.socket;
+            if !write_response_once(head, body, &mut self.sent, |parts| {
+                socket.write_vectored(parts)
+            })? {
+                return Ok(ControlFlow::Break(Interest::Write));
+            }
+            self.last = clock_now();
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn parse_request(
+        &mut self,
+        site: &Site,
+        parse_pending: &mut bool,
+        observe: &mut impl FnMut(DriveObservation<'_>),
+    ) -> io::Result<()> {
+        let mut native = None;
+        let result = parse_request_step(&self.request, self.request_len, parse_pending, |input| {
+            core::request(input, site, &mut self.header, &mut native)
+        });
+        let selected = result
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .and_then(|reply| reply.remaining(&self.header, site.as_parts().1, 0).ok());
+        observe(DriveObservation::ParseRequest {
+            request: self.request.get(..self.request_len),
+            native,
+            result: &result,
+            selected,
+        });
+        self.reply = result?;
+        Ok(())
+    }
+
+    fn receive_tls(
+        &mut self,
+        parse_pending: &mut bool,
+        observe: &mut impl FnMut(DriveObservation<'_>),
+    ) -> io::Result<ControlFlow<Interest>> {
+        let tls = self.tls.as_mut().ok_or(io::ErrorKind::InvalidData)?;
+        let phase_before = tls.state.phase();
+        let suite_before = tls.state.cipher_suite();
+        let gate_open_before = tls.state.receive_gate_open();
+        let request_before = self.request_len;
+        let mut native = None;
+        let mut fallback_close_word = None;
+        let result = process_tls_input(
+            (&mut tls.rx[..], &mut tls.rx_len),
+            (&mut self.request, &mut self.request_len),
+            (&mut tls.tx, &mut tls.output),
+            &mut tls.state,
+            |state, wire, output, app| state.input(wire, output, app, &mut native),
+            |state, output| state.close(output, &mut fallback_close_word),
+        );
+        observe(DriveObservation::ReceiveTls {
+            phase_before,
+            phase_after: tls.state.phase(),
+            suite_before,
+            suite_after: tls.state.cipher_suite(),
+            gate_open_before,
+            gate_open_after: tls.state.receive_gate_open(),
+            native,
+            fallback_close_word,
+            result: &result,
+            spans: ReceiveSpans::capture(
+                (&tls.rx[..], tls.rx_len),
+                (&self.request, request_before, self.request_len),
+                (&tls.tx, &tls.output),
+            ),
+        });
+        match result? {
+            ReceiveStep::EmptyInput | ReceiveStep::NeedMore => {
+                Ok(ControlFlow::Break(Interest::Read))
+            }
+            ReceiveStep::Progress { record, .. } => {
+                *parse_pending = record.app != 0;
+                Ok(ControlFlow::Continue(()))
+            }
+        }
+    }
+
+    pub fn activity(&self) -> (ClockTime, bool) {
+        (self.last, self.lingering)
     }
 }

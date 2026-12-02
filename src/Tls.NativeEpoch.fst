@@ -78,7 +78,7 @@ noextract let observe_server_epoch
 
 let frames_waiting_epoch (event:Hs.event) : Tot bool =
   match event with
-  | Hs.SocketReady _ _ | Hs.SocketWrite _ _ | Hs.AwaitInput _ | Hs.Sweep
+  | Hs.SocketReady _ _ | Hs.SocketWrite _ _ | Hs.AwaitInput _ | Hs.HalfClose _ _ | Hs.Sweep | Hs.StopServer
   | Hs.TlsResult Hs.NeedMore _ | Hs.TlsResult Hs.CompatibilityCcs _ -> true
   | _ -> false
 

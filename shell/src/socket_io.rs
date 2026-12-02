@@ -198,6 +198,14 @@ pub enum ParseFailure {
     Parser(io::Error),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeHttpReport {
+    pub request_len: u32,
+    pub entry_count: u32,
+    pub blob_len: u32,
+    pub words: [u32; 10],
+}
+
 impl From<ParseFailure> for io::Error {
     fn from(failure: ParseFailure) -> Self {
         match failure {

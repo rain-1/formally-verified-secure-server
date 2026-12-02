@@ -306,14 +306,14 @@ let receive_observed_length (report:option App.input_result) : Tot nat =
   | Some (App.Delivered _ length) | Some (App.Terminal _ length) -> length
   | _ -> 0
 
-noextract let valid_receive_report (live:iteration) (report:option App.input_result) : prop =
-  receive_consumed report <= S.length live.wire /\
+noextract let valid_receive_report (live:iteration) (report:option App.input_result) : Tot bool =
+  receive_consumed report <= S.length live.wire &&
   (match report with
-   | None -> S.length live.wire == 0
+   | None -> S.length live.wire = 0
    | Some App.NeedMore | Some App.InputFailed -> 0 < S.length live.wire
    | Some (App.Delivered _ payload) -> S.length live.request + payload <= 8192
    | Some (App.Terminal _ count) -> count <= 20480
-   | Some (App.ShutdownOutputFailed _) -> True)
+   | Some (App.ShutdownOutputFailed _) -> true)
 
 let waits_for_read (report:option App.input_result) : Tot bool =
   match report with | None | Some App.NeedMore -> true | _ -> false
@@ -396,16 +396,16 @@ let handshake_emitted (report:option Hs.handshake_result) : Tot nat =
   | Some (Hs.ServerFlight _ length _) | Some (Hs.TerminalInput _ length) -> length
   | _ -> 0
 
-noextract let valid_handshake_report (live:iteration) (report:option Hs.handshake_result) : prop =
-  handshake_consumed report <= S.length live.wire /\ handshake_emitted report <= 20480 /\
+noextract let valid_handshake_report (live:iteration) (report:option Hs.handshake_result) : Tot bool =
+  handshake_consumed report <= S.length live.wire && handshake_emitted report <= 20480 &&
   (match report with
-   | None -> S.length live.wire == 0
+   | None -> S.length live.wire = 0
    | Some Hs.InputFailed | Some Hs.NeedMore -> 0 < S.length live.wire
    | Some (Hs.ServerFlight count _ suite) ->
-       live.native_phase == 0 /\ 9 <= count /\ count <= 4105 /\ (suite == 1uy ==> live.aes_enabled)
-   | Some Hs.CompatibilityCcs -> live.native_phase == 1
-   | Some (Hs.ClientFinished count) -> live.native_phase == 1 /\ 58 <= count /\ count <= 16645
-   | Some (Hs.TerminalInput _ _) | Some (Hs.ShutdownOutputFailed _) -> True)
+       live.native_phase = 0 && 9 <= count && count <= 4105 && (suite <> 1uy || live.aes_enabled)
+   | Some Hs.CompatibilityCcs -> live.native_phase = 1
+   | Some (Hs.ClientFinished count) -> live.native_phase = 1 && 58 <= count && count <= 16645
+   | Some (Hs.TerminalInput _ _) | Some (Hs.ShutdownOutputFailed _) -> true)
 
 noextract let after_handshake_receive (live:iteration)
     (report:option Hs.handshake_result{valid_handshake_report live report})

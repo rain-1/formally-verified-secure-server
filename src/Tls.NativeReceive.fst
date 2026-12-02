@@ -22,6 +22,39 @@ open Tls.Conn
 
 #set-options "--fuel 2 --ifuel 1 --split_queries always --z3rlimit 400"
 
+type input_call_report = {
+  wire_length: nat;
+  application_capacity: nat;
+  consumed_word: U32.t;
+  emitted_word: U32.t;
+  delivered_word: U32.t;
+  status_word: U32.t;
+}
+
+type receive_call_reports = {
+  input_call: option input_call_report;
+  fallback_close_word: option U32.t;
+}
+
+let fallback_word_matches (needed plaintext:bool) (word:option U32.t)
+    (fallback:Hs.fallback_output plaintext) : Tot bool =
+  match word, fallback with
+  | None, None -> not needed
+  | Some written, Some length ->
+      needed && Poll.valid_close_word plaintext written && U32.v written = length
+  | Some written, None -> needed && not (Poll.valid_close_word plaintext written)
+  | None, Some _ -> false
+
+noextract let input_call_report_at (after:HS.mem) (res:resb{B.live after res})
+    (wire_length application_capacity:nat) : GTot input_call_report = {
+  wire_length;
+  application_capacity;
+  consumed_word = B.get after res 0;
+  emitted_word = B.get after res 1;
+  delivered_word = B.get after res 2;
+  status_word = B.get after res 3;
+}
+
 private let application_input_preserves_phase (before after:HS.mem) (st:stb)
     (wire:ibuf) (out:ibuf{B.length out >= 24}) (app:ibuf) (res:resb)
   : Lemma (requires application_input_result before after st wire out app res)
@@ -52,6 +85,14 @@ private let application_completion (registered:Events.socket_interest) (register
   | App.NeedMore -> Some (read_yield_outcome registered register_ok)
   | App.InputFailed | App.ShutdownOutputFailed _ -> Some Reactor.DriveFailed
   | App.Delivered _ _ | App.Terminal _ _ -> None
+
+private let receive_memory (used_close:bool) (after closed:HS.mem)
+  : Tot (memory:HS.mem{memory == (if used_close then closed else after)}) =
+  if used_close then closed else after
+
+private let application_output (result:App.input_result) (data:Spec.bytes)
+  : Tot (output:Spec.bytes{output == (if App.Terminal? result then data else S.empty)}) =
+  if App.Terminal? result then data else S.empty
 
 (* An empty pending wire span yields before the Rust input wrapper calls C. *)
 noextract let empty_receive_report (#now:nat) (#before:Reactor.state{Reactor.driving before})
@@ -125,7 +166,11 @@ noextract let application_receive_report
          | App.Terminal _ emitted ->
              let h = if B.get after res 3 = 2ul && B.get after res 1 = 0ul then closed else after in
              emitted <= B.length out /\ report.output == S.slice (B.as_seq h out) 0 emitted
-         | _ -> report.output == S.empty)}) =
+         | _ -> report.output == S.empty)} &
+      data:Spec.bytes{S.length data == Snapshot.receive_observed_length (Some result) /\
+        Native.native_application_receive_bytes after closed out app res result data /\
+        data == (match result with
+          | App.Delivered _ _ -> report.application | App.Terminal _ _ -> report.output | _ -> S.empty)}) =
   let reactor_prior = Reactor.ApplicationHistory trace prior in
   Snapshot.capture_agrees reactor_prior live;
   Snapshot.receive_snapshot_has_abi_counts reactor_prior live;
@@ -134,23 +179,33 @@ noextract let application_receive_report
     Native.observe_native_application_input prior at live before after closed st wire out app res fallback register_ok in
   let status = B.get after res 3 in
   let uses_close = status = 2ul && B.get after res 1 = 0ul && Some? fallback in
-  let h = if uses_close then closed else after in
+  let h = receive_memory uses_close after closed in
   let consumed = U32.v (B.get after res 0) in
   let delivered = U32.v (B.get after res 2) in
   let appended = S.slice (B.as_seq after app) 0 delivered in
-  let output = match result with | App.Terminal _ _ -> data | _ -> S.empty in
+  let output = application_output result data in
   S.lemma_len_slice (B.as_seq after app) 0 delivered;
   S.lemma_len_slice (B.as_seq before wire) consumed (B.length wire);
+  assert (Prefix.native_cipher_suite after st == live.suite);
   (match fallback with
    | Some length -> if uses_close then alert_preserves_cipher_suite after closed st out length
    | None -> ());
   assert (phase_at h st == 2uy);
+  assert (Prefix.native_cipher_suite h st == live.suite);
   assert (live.wire == B.as_seq before wire);
   assert (Snapshot.receive_consumed (Some result) == consumed);
+  assert (S.length data == Snapshot.receive_observed_length (Some result));
+  assert (Native.native_application_receive_bytes after closed out app res result data);
   (match result with
    | App.Delivered _ _ -> assert (data == appended)
+   | App.Terminal _ emitted ->
+       let output_memory = receive_memory (status = 2ul && B.get after res 1 = 0ul) after closed in
+       assert (emitted <= B.length out /\ output == S.slice (B.as_seq output_memory out) 0 emitted);
+       S.lemma_empty appended;
+       S.append_empty_r live.request
    | App.InputFailed -> assert False
-   | App.NeedMore | App.Terminal _ _ | App.ShutdownOutputFailed _ ->
+   | App.NeedMore | App.ShutdownOutputFailed _ ->
+       assert (data == S.empty);
        S.lemma_empty appended;
        S.append_empty_r live.request);
   let classified = Poll.ApplicationReceive (Some result) in
@@ -174,13 +229,11 @@ noextract let application_receive_report
   assert (updated.wire == report.pending_wire /\ updated.request == report.pending_request /\
     updated.queued == report.output /\ updated.native_phase == report.phase_after /\
     updated.closing == report.closing);
-  (match result with
-   | App.NeedMore -> assert (Poll.received_record_matches (Reactor.Established c) live report)
-   | App.InputFailed -> assert False
-   | App.Delivered _ _ -> assert (Poll.received_record_matches (Reactor.Established c) live report)
-   | App.Terminal _ _ -> assert (Poll.received_record_matches (Reactor.Established c) live report)
-   | App.ShutdownOutputFailed _ -> assert (Poll.received_record_matches (Reactor.Established c) live report));
-  (| result, report |)
+  match result with
+  | App.InputFailed -> assert False; FStar.Pervasives.false_elim ()
+  | App.NeedMore | App.Delivered _ _ | App.Terminal _ _ | App.ShutdownOutputFailed _ ->
+      assert (Poll.received_record_matches (Reactor.Established c) live report);
+      (| result, report, data |)
 
 private let handshake_completion (registered:Events.socket_interest) (register_ok:bool)
     (result:Hs.handshake_result) : Tot (option Reactor.dispatch_outcome) =
@@ -257,6 +310,7 @@ noextract let handshake_receive_report
       report:Poll.received_record{
         Poll.received_record_matches (Reactor.Handshaking c) live report /\
         report.result == Poll.HandshakeReceive (Some result) /\
+        S.length report.output == Snapshot.handshake_emitted (Some result) /\
         report.phase_before == U8.v (phase_at before st) /\
         report.suite_before == Prefix.native_cipher_suite before st /\
         (let h = if B.get after res 3 = 2ul && B.get after res 1 = 0ul && Some? fallback then closed else after in
@@ -272,7 +326,7 @@ noextract let handshake_receive_report
     Prefix.observe_native_handshake_input #now #c #trace prior live at before after closed st tr chain pkey rnd
       wire out res fallback register_ok in
   let use_close = B.get after res 3 = 2ul && B.get after res 1 = 0ul && Some? fallback in
-  let h = if use_close then closed else after in
+  let h = receive_memory use_close after closed in
   let consumed = U32.v (B.get after res 0) in
   (match fallback with
    | Some length -> if use_close then alert_preserves_cipher_suite after closed st out length

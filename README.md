@@ -22,7 +22,7 @@ Percentages count completed modules, test cases, or equally weighted roadmap mil
 
 In-process fuzzing checks output bounds across 400,000 HTTP and 100,000 TLS inputs. ASan detects memory errors on exercised paths. UBSan checks selected undefined behavior, including signed overflow.
 
-**Good places to start.** Specify the end-to-end TLS security model, or repeat the timing checks on another CPU. [TLS proofs](docs/PROOFS.md#tls-13-srctlsfst) · [Timing checks](docs/ASSURANCE.md#constant-time-checks)
+**Good places to start.** Connect the TLS security trace to the active-network experiments and primitive-security reductions, or repeat the timing checks on another CPU. [TLS security experiment](docs/SPECIFICATION-AUDIT.md#tls-security-experiment) · [Timing checks](docs/ASSURANCE.md#constant-time-checks)
 
 ### Formalization progress by commit
 

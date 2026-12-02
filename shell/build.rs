@@ -1,6 +1,7 @@
 use std::path::Path;
 
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(kani)");
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../_build/native");
     println!(
         "cargo:rerun-if-changed={}",

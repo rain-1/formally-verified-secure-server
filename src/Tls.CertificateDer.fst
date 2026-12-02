@@ -69,3 +69,28 @@ let take_tlv_exact (wire:Frame.transcript) (tag:U8.t) (value rest:Frame.transcri
         assert (take_tlv wire tag == finish_tlv wire header len))) in
   FStar.Classical.move_requires accepted ();
   FStar.Classical.move_requires complete ()
+
+(* Signing covers the header as well as the value. Recover that span from
+   the same parse that selects the value and the unconsumed suffix. *)
+noextract let take_encoded_tlv (wire:Frame.transcript) (tag:U8.t)
+  : GTot (result:option (Frame.transcript & Frame.transcript & Frame.transcript){
+      match result with
+      | None -> take_tlv wire tag == None
+      | Some (encoded, value, rest) ->
+          take_tlv wire tag == Some (value, rest) /\
+          S.length rest <= S.length wire /\
+          encoded == S.slice wire 0 (S.length wire - S.length rest)}) =
+  match take_tlv wire tag with
+  | None -> None
+  | Some (value, rest) ->
+      take_tlv_exact wire tag value rest;
+      let bounded header len : Lemma
+          (requires has_tlv_prefix wire tag header len value rest)
+          (ensures S.length rest <= S.length wire) = () in
+      FStar.Classical.exists_elim (S.length rest <= S.length wire)
+        #nat #(fun header -> exists len. has_tlv_prefix wire tag header len value rest)
+        () (fun header ->
+          FStar.Classical.exists_elim (S.length rest <= S.length wire)
+            #nat #(fun len -> has_tlv_prefix wire tag header len value rest)
+            () (fun len -> bounded header len));
+      Some (S.slice wire 0 (S.length wire - S.length rest), value, rest)
