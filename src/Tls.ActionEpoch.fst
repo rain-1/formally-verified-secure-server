@@ -2,6 +2,7 @@ module Tls.ActionEpoch
 
 module Accept = Tls.AcceptWake
 module App = Tls.ApplicationDriver
+module B = LowStar.Buffer
 module Driver = Tls.DriverProgress
 module Epoch = Tls.ConnectionEpoch
 module Events = Tls.ConnectionLifetime
@@ -12,8 +13,11 @@ module Native = Tls.NativeReceive
 module Poll = Tls.ReactorPoll
 module PollEpoch = Tls.PollEpoch
 module Reactor = Tls.Reactor
+module Response = Tls.ResponseEpoch
 module Seq = FStar.Seq
 module Snapshot = Tls.ReactorSnapshot
+module State = Tls.State
+module Trace = Tls.Trace
 module U8 = FStar.UInt8
 module U32 = FStar.UInt32
 module U128 = FStar.UInt128
@@ -107,6 +111,14 @@ noextract type certify_response_seal (aes:bool) =
   GTot (written:U32.t{U32.v written == Seq.length report.output} & final:Epoch.epoch &
     (let (| time, _, step, _ |) = observed in Epoch.step_report aes prior time step stage final))
 
+noextract type close_certificate (aes:bool) (#now:nat) (#before:Reactor.state)
+    (prior:Reactor.observations now before) (report:Poll.retired_reply)
+    (observed:Poll.observed_action prior) (stage:Epoch.epoch) =
+  (written:U32.t{match report.retirement with
+    | Poll.RetiredClose (Some output) -> U32.v written == Seq.length output
+    | _ -> False} & final:Epoch.epoch &
+    (let (| time, _, step, _ |) = observed in Epoch.step_report aes prior time step stage final))
+
 noextract type certify_local_close (aes:bool) =
   #now:nat -> before:Reactor.state{Reactor.driving before} -> prior:Reactor.observations now before ->
   live:Snapshot.iteration{Snapshot.agrees prior live /\ Snapshot.response_remaining live == 0 /\
@@ -116,10 +128,50 @@ noextract type certify_local_close (aes:bool) =
     (match report.retirement with | Poll.RetiredClose (Some _) -> True | _ -> False)} ->
   observed:Poll.observed_action prior{observed == Poll.apply_observed_retirement before prior live at report} ->
   stage:Epoch.epoch -> Epoch.invariant aes prior stage ->
-  GTot (written:U32.t{match report.retirement with
-      | Poll.RetiredClose (Some output) -> U32.v written == Seq.length output
-      | _ -> False} & final:Epoch.epoch &
-    (let (| time, _, step, _ |) = observed in Epoch.step_report aes prior time step stage final))
+  GTot (close_certificate aes prior report observed stage)
+
+noextract type observe_close_call =
+  State.state_bytes -> Seq.seq U8.t -> GTot (option Response.measured_close_call)
+
+(* A replay lookup can fail. Only the captured native state and emitted
+   bytes of a matching call can extend the application epoch. *)
+private noextract let certify_captured_close (aes:bool) (measure:observe_close_call)
+    (#now:nat) (before:Reactor.state{Reactor.driving before}) (prior:Reactor.observations now before)
+    (live:Snapshot.iteration{Snapshot.agrees prior live /\ Snapshot.response_remaining live == 0 /\
+      Driver.next_action (Snapshot.capture live) true (Some? live.reply) == Driver.Respond})
+    (at:nat{now <= at}) (report:Poll.retired_reply{Poll.retired_reply_matches live report /\
+      (match report.retirement with | Poll.RetiredClose (Some _) -> True | _ -> False)})
+    (observed:Poll.observed_action prior{observed == Poll.apply_observed_retirement before prior live at report})
+    (stage:Epoch.epoch) (current:Epoch.invariant aes prior stage)
+  : GTot (option (close_certificate aes prior report observed stage)) =
+  match current with
+  | Epoch.Established model (Some state) witness ->
+      let Wake.Live _ _ _ history = witness in
+      let Poll.RetiredClose (Some output) = report.retirement in
+      (match measure state output with
+       | None -> None
+       | Some call ->
+           let actual_state = B.as_seq call.before call.state in
+           let actual_output = Response.close_call_bytes call in
+           if Seq.eq state actual_state && Seq.eq output actual_output then (
+             Seq.lemma_eq_elim state actual_state;
+             Seq.lemma_eq_elim output actual_output;
+             Trace.application_history_counts model history;
+             let written = U32.v call.word in
+             let change = Wake.report_local_close model (Reactor.pending_wire prior)
+               call.before call.after call.state call.output written in
+             let next_state = B.as_seq call.after call.state in
+             let (| time, destination, step, _ |) = observed in
+             let Reactor.ApplicationStep #_ #connection event next data = step in
+             let recorded = Wake.RecordedApplication #model #now #before #prior #time #state #connection
+               event next data change in
+             let cert : close_certificate aes prior report observed stage =
+               (| call.word, Epoch.Application model (Some next_state),
+                 Epoch.ApplicationStep #aes #now #before #prior #time #destination #step
+                   model state (Some next_state) recorded (Gate.Unchanged ()) |) in
+             Some cert
+           ) else None)
+  | _ -> None
 
 noextract let framed_observation
     (aes:bool) (#now:nat) (#before:Reactor.state{Reactor.driving before})
@@ -971,7 +1023,7 @@ private noextract let measured_native_step (aes:bool) (#now:nat) (#before:Reacto
 (* The operation-specific observers supply their existing native contracts.
    A receive witness must describe the same callback and the same clock. *)
 noextract let observe_action_from_native (aes:bool) (receive:observe_certified_receive aes)
-    (seal:certify_response_seal aes) (close:certify_local_close aes)
+    (seal:certify_response_seal aes) (close:observe_close_call)
   : observe_native_action aes =
   fun #now #before prior live completed sample decoded stage current ->
     match sample with
@@ -995,13 +1047,13 @@ noextract let observe_action_from_native (aes:bool) (receive:observe_certified_r
         (match report.retirement with
          | Poll.RetiredClose (Some _) ->
              let observed = Poll.apply_observed_retirement before prior live now report in
-             let (| written, final, witness |) = close before prior live now report observed stage current in
-             (match retired.close_report with
-              | Some seen ->
-                  if seen.close_word = Some written then
+             (match certify_captured_close aes close before prior live now report observed stage current,
+                    retired.close_report with
+              | Some (| written, final, witness |), Some seen ->
+                  if seen.Poll.close_word = Some written then
                     Some (measured_native_step aes prior stage decoded final witness)
                   else None
-              | None -> None)
+              | _, _ -> None)
          | _ -> None)
     | WroteQueue _ | ParsedRequest _ _ | HalfClosed _ -> None
 

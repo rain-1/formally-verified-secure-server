@@ -3,6 +3,7 @@ module Tls.ResponseEpoch
 module App = Tls.ApplicationDriver
 module B = LowStar.Buffer
 module Chunks = Tls.ResponseChunk
+module Conn = Tls.Conn
 module Driver = Tls.DriverProgress
 module Epoch = Tls.ConnectionEpoch
 module Gate = Tls.ReceiveGateEpoch
@@ -17,10 +18,51 @@ module Streams = Tls.ApplicationBytes
 module Trace = Tls.Trace
 module U32 = FStar.UInt32
 module Wake = Tls.WakeEpoch
+open FStar.HyperStack.ST
 open Tls.State
 open Tls.Util
 
 #set-options "--fuel 2 --ifuel 1 --split_queries always --z3rlimit 400"
+
+noextract noeq type measured_close_call = {
+  before: HS.mem;
+  after: HS.mem;
+  state: st:stb{B.live before st /\ B.live after st};
+  output: out:ibuf{B.live after out /\ B.length out >= 24};
+  word: n:U32.t{U32.v n <= 24 /\
+    alert_output before state 1uy 0uy (B.as_seq after output) (U32.v n) after};
+}
+
+noextract let close_call_bytes (call:measured_close_call)
+  : GTot (bytes:Tls.Spec.bytes{S.length bytes == U32.v call.word}) =
+  let output = B.as_seq call.after call.output in
+  S.lemma_len_slice output 0 (U32.v call.word);
+  S.slice output 0 (U32.v call.word)
+
+(* The witness describes the same state and output buffers as the public
+   native call, including its zero-byte protected-close result. *)
+noextract
+val close_with_witness : st:stb -> out:ibuf{B.length out >= 24}
+  -> Stack U32.t
+    (requires fun h -> B.live h st /\ B.live h out /\ B.disjoint st out)
+    (ensures fun before word after ->
+      B.modifies (B.loc_union (B.loc_buffer out) (B.loc_buffer st)) before after /\
+      (exists (call:measured_close_call). call.before == before /\ call.after == after /\
+        call.state == st /\ call.output == out /\ call.word == word))
+
+let close_with_witness st out =
+  let before = get () in
+  let word = Conn.close_notify st out in
+  let after = get () in
+  let capture () : Lemma
+    (exists (call:measured_close_call). call.before == before /\ call.after == after /\
+      call.state == st /\ call.output == out /\ call.word == word) =
+    let call : measured_close_call = {before; after; state = st; output = out; word} in
+    FStar.Classical.exists_intro
+      (fun c -> c.before == before /\ c.after == after /\
+        c.state == st /\ c.output == out /\ c.word == word) call in
+  capture ();
+  word
 
 (* Keep the exact parse witness alive while advancing the server sequence
    and queuing the ciphertext from that same response chunk. *)
