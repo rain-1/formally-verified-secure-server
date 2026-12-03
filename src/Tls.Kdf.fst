@@ -123,19 +123,20 @@ let derived out secret =
   pop_frame ()
 
 (* handshake secret = Extract(Derive-Secret(Extract(0,0),"derived",""), ECDHE) *)
-val hs_secret : hs:ibuf{B.length hs = 32} -> shared:ibuf{B.length shared = 32}
+val hs_secret : hs:ibuf{B.length hs = 32} -> shared:ibuf
+  -> len:U32.t{U32.v len = B.length shared /\ (len == 32ul \/ len == 64ul)}
   -> Stack unit
      (requires fun h -> B.live h hs /\ B.live h shared /\ B.disjoint hs shared)
      (ensures fun h0 _ h1 -> B.modifies (B.loc_buffer hs) h0 h1 /\
         B.as_seq h1 hs == Spec.handshake_secret (B.as_seq h0 shared))
-let hs_secret hs shared =
+let hs_secret hs shared len =
   push_frame ();
   let z32 = B.alloca 0uy 32ul in
   let es = B.alloca 0uy 32ul in
   let d1 = B.alloca 0uy 32ul in
   Hacl.HKDF.extract_sha2_256 es z32 32ul z32 32ul;
   derived d1 es;
-  Hacl.HKDF.extract_sha2_256 hs d1 32ul shared 32ul;
+  Hacl.HKDF.extract_sha2_256 hs d1 32ul shared len;
   pop_frame ()
 
 (* master secret = Extract(Derive-Secret(hs,"derived",""), 0) *)
@@ -211,7 +212,8 @@ let traffic_secrets st tr hs =
 
 [@@"opaque_to_smt"]
 noextract let handshake_schedule (state:Spec.bytes{S.length state = 512})
-  (shared:Spec.bytes{S.length shared = 32}) (messages:Spec.bytes{S.length messages <= 20480}) : prop =
+  (shared:Spec.bytes{S.length shared = 32 \/ S.length shared = 64})
+  (messages:Spec.bytes{S.length messages <= 20480}) : prop =
   let hs = Spec.handshake_secret shared in
   let th = Spec.sha256 messages in
   S.slice state (U32.v o_chs) (U32.v o_chs + 32) == Spec.derive_secret hs (Spec.lit_bytes "c hs traffic") th /\
@@ -220,7 +222,8 @@ noextract let handshake_schedule (state:Spec.bytes{S.length state = 512})
   handshake_keys state
 
 (* after ClientHello+ServerHello are in the transcript *)
-val key_sched : st:stb -> tr:trb -> shared:ibuf{B.length shared = 32}
+val key_sched : st:stb -> tr:trb -> shared:ibuf
+  -> len:U32.t{U32.v len = B.length shared /\ (len == 32ul \/ len == 64ul)}
   -> Stack unit
      (requires fun h -> B.live h st /\ B.live h tr /\ B.live h shared /\ B.disjoint st tr /\ B.disjoint st shared /\ B.disjoint tr shared)
      (ensures fun h0 _ h1 -> B.modifies (B.loc_buffer st) h0 h1 /\
@@ -229,12 +232,12 @@ val key_sched : st:stb -> tr:trb -> shared:ibuf{B.length shared = 32}
         B.get h1 st (U32.v o_suite) == B.get h0 st (U32.v o_suite) /\
         handshake_schedule (B.as_seq h1 st) (B.as_seq h0 shared) (transcript h0 st tr))
 #push-options "--split_queries always"
-let key_sched st tr shared =
+let key_sched st tr shared len =
   let h0 = get () in
   push_frame ();
   let hs = B.alloca 0uy 32ul in
   let ms = B.alloca 0uy 32ul in
-  hs_secret hs shared;
+  hs_secret hs shared len;
   traffic_secrets st tr hs;
   let ha = get () in
   master_secret ms hs;

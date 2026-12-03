@@ -7,4 +7,4 @@ exec "$D/.toolchain/everparse/everparse/bin/fstar.exe" \
   --include "$D/third_party/hacl-fstar/specs" \
   --include "$D/third_party/hacl-fstar/lib" \
   --include "$D/third_party/hacl-fstar/vale" \
-  --extract "* -Spec -Lib -Vale -Tls.AesGcm -Tls.Spec" "$@"
+  --extract "* -Spec -Lib -Vale -Tls.AesGcm -Tls.Spec -Tls.PqcHybrid" "$@"

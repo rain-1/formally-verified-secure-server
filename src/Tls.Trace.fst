@@ -1297,6 +1297,7 @@ private let server_hello_share (random:traffic_secret) (sid:Spec.bytes{S.length 
       S.slice server (S.length server - 32) (S.length server) == share) =
   let hello = Spec.server_hello random sid suite share in
   reveal_opaque (`%Spec.server_hello) hello;
+  reveal_opaque (`%Spec.server_hello_for_group) (Spec.server_hello_for_group random sid suite 29 share);
   S.lemma_eq_intro (S.slice hello (S.length hello - 32) (S.length hello)) share
 
 let record_round_trip (suite:negotiated_suite)

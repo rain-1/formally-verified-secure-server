@@ -38,6 +38,18 @@ extern "C" {
         app_cap: u32,
         result: *mut u32,
     );
+    fn Tls_PqcConn_input_hello(
+        state: *mut u8,
+        transcript: *mut u8,
+        chain: *const u8,
+        chain_len: u32,
+        key: *const u8,
+        random: *const u8,
+        input: *const u8,
+        input_len: u32,
+        out: *mut u8,
+        result: *mut u32,
+    );
     fn Tls_Conn_seal_app(state: *mut u8, plain: *const u8, len: u32, out: *mut u8) -> u32;
     fn Tls_Conn_close_notify(state: *mut u8, out: *mut u8) -> u32;
     fn Tls_Credentials_matches(key: *const u8, point: *const u8, len: u32) -> bool;
@@ -47,7 +59,7 @@ extern "C" {
     fn EverCrypt_AutoConfig2_has_sse() -> bool;
     fn EverCrypt_AutoConfig2_has_avx() -> bool;
     fn EverCrypt_AutoConfig2_has_movbe() -> bool;
-    fn Lib_Memzero0_memzero0(dst: *mut u8, len: u64);
+    pub(crate) fn Lib_Memzero0_memzero0(dst: *mut u8, len: u64);
 }
 
 fn invalid_result() -> io::Error {
@@ -134,6 +146,7 @@ pub struct Credentials {
     chain: Vec<u8>,
     key: Box<Secret<32>>,
     aes_ok: bool,
+    hybrid_required: bool,
 }
 
 fn aes_backend_available() -> bool {
@@ -175,11 +188,16 @@ impl Credentials {
             chain,
             key,
             aes_ok: aes_backend_available(),
+            hybrid_required: false,
         })
     }
 
     pub fn aes_ok(&self) -> bool {
         self.aes_ok
+    }
+
+    pub fn require_hybrid(&mut self) {
+        self.hybrid_required = true;
     }
 }
 
@@ -218,30 +236,47 @@ impl<'cred> TlsState<'cred> {
             receive,
         } = self;
         receive.input(input.len(), app.len(), || {
-            let mut random = Secret([0; 96]);
+            let mut random = Secret([0; 128]);
+            let hybrid_hello = state.0[0] == 0 && credentials.hybrid_required;
             if state.0[0] == 0 {
                 // Tls.State.o_phase: waiting for ClientHello.
-                crate::linux::fill_random(&mut random.0)?;
+                let len = if hybrid_hello { 128 } else { 96 };
+                crate::linux::fill_random(&mut random.0[..len])?;
             }
             let mut result = [0; 4];
             // Fixed arrays enforce the state, transcript, key, random, and output
             // lengths. The independently owned immutable inputs and exclusive
             // mutable borrows enforce the core's buffer-disjointness requirements.
             unsafe {
-                Tls_Conn_input(
-                    state.0.as_mut_ptr(),
-                    transcript.as_mut_ptr(),
-                    credentials.chain.as_ptr(),
-                    credentials.chain.len() as u32,
-                    credentials.key.0.as_ptr(),
-                    random.0.as_ptr(),
-                    input.as_ptr(),
-                    input.len() as u32,
-                    out.as_mut_ptr(),
-                    app.as_mut_ptr(),
-                    app.len() as u32,
-                    result.as_mut_ptr(),
-                );
+                if hybrid_hello {
+                    Tls_PqcConn_input_hello(
+                        state.0.as_mut_ptr(),
+                        transcript.as_mut_ptr(),
+                        credentials.chain.as_ptr(),
+                        credentials.chain.len() as u32,
+                        credentials.key.0.as_ptr(),
+                        random.0.as_ptr(),
+                        input.as_ptr(),
+                        input.len() as u32,
+                        out.as_mut_ptr(),
+                        result.as_mut_ptr(),
+                    );
+                } else {
+                    Tls_Conn_input(
+                        state.0.as_mut_ptr(),
+                        transcript.as_mut_ptr(),
+                        credentials.chain.as_ptr(),
+                        credentials.chain.len() as u32,
+                        credentials.key.0.as_ptr(),
+                        random.0.as_ptr(),
+                        input.as_ptr(),
+                        input.len() as u32,
+                        out.as_mut_ptr(),
+                        app.as_mut_ptr(),
+                        app.len() as u32,
+                        result.as_mut_ptr(),
+                    );
+                }
             }
             *native = Some(NativeInputReport {
                 wire_len: input.len(),

@@ -1,6 +1,7 @@
 # Targets:
 #   make verify   verify all F* sources
-#   make verify-pqc   verify the RFC 10024 hybrid byte layout model
+#   make verify-pqc   verify the native X25519MLKEM768 handshake and wire layout
+#   make verify-pqc-abi   verify the Rust ML-KEM adapter with Kani
 #   make verify-shell-tls   verify Rust TLS ingress, queued writes, and startup credentials with Kani
 #   make verify-shell-dispatch   check the bounded TLS wake and writable resumption harness
 #   make verify-shell-table   check token routing in a bounded Rust connection table
@@ -32,6 +33,10 @@ MODS := Tls.Spec Http.Spec Http.Core Http.Parse Http.Server \
         Hacl.Hash.SHA2 Hacl.HMAC Hacl.HKDF Hacl.Curve25519_51 Hacl.AEAD_Chacha20Poly1305 Hacl.P256 EverCrypt.AEAD \
         Tls.Util Tls.Credentials Tls.Crypto Tls.ChValid Tls.Hello Tls.State Tls.Kdf Tls.Flight Tls.Server Tls.Conn
 FST_SOURCES := $(addprefix src/,$(addsuffix .fst,$(MODS)))
+FST_PQC_SOURCES := src/Rust.MlKem768.fst src/Tls.PqcHybrid.fst src/Tls.PqcServer.fst src/Tls.PqcConn.fst
+FST_PQC_INPUT := $(addprefix src/,Tls.Spec.fst Tls.Hello.fst Tls.Kdf.fst)
+FST_PQC_CORE := $(addprefix src/,Tls.Flight.fst Tls.Server.fst Tls.Conn.fst)
+FST_PQC_PROOFS := $(FST_PQC_SOURCES) src/Tls.PqcFinished.fst
 FST_AES_MODEL := src/Tls.ByteXor.fst src/Tls.AesCounter.fst src/Tls.AesGcm.fsti src/Tls.AesGcm.fst
 FST_PROOFS := src/Tls.Sequence.fst src/Tls.ReceiveHistory.fst src/Tls.SocketIngress.fst src/Tls.SocketEgress.fst \
   src/Tls.ResponseChunk.fst src/Tls.ReplyRetirement.fst src/Tls.ConnectionLifetime.fst \
@@ -79,23 +84,31 @@ HACL_SRC := $(addprefix csrc/hacl/,Hacl_AEAD_Chacha20Poly1305.c Hacl_Bignum256.c
   EverCrypt_AEAD.c EverCrypt_Chacha20Poly1305.c EverCrypt_Poly1305.c Vale.c) $(AUTO_CONFIG_SRC) \
   csrc/hacl/aesgcm-x86_64-linux.S csrc/hacl/cpuid-x86_64-linux.S csrc/hacl/poly1305-x86_64-linux.S
 CORE_SRC := _build/c/Http_Server.c _build/c/Tls_Credentials.c _build/c/Tls_Conn.c csrc/everparse/ClientHello.c csrc/everparse/ch_check.c $(HACL_SRC)
+PQC_SRC := _build/c/Tls_PqcConn.c
 CORE_INCLUDE_DIRS := _build/c csrc/hacl csrc/krml csrc/everparse
 RUST_LINK := $(RUST_LIBS) $(addprefix -C link-arg=,$(LDFLAGS))
 export PATH := $(E)/bin:$(PATH)
 
-.PHONY: verify verify-pqc verify-shell-tls verify-shell-dispatch verify-shell-table verify-aes-backend verify-aes-backend-deployment c native server server-static test-matrix fuzz timing ct-trace clean
-verify: verify-pqc
+.PHONY: verify verify-pqc verify-pqc-abi verify-shell-tls verify-shell-dispatch verify-shell-table verify-aes-backend verify-aes-backend-deployment c native server server-static test-matrix fuzz timing ct-trace clean
+verify:
 	@mkdir -p $(CACHE)
-	@for source in $(VALE_SOURCES) $(FST_AES_MODEL) $(FST_SOURCES) $(FST_PROOFS); do \
+	@for source in $(VALE_SOURCES) $(FST_AES_MODEL) $(FST_SOURCES) $(FST_PROOFS) $(FST_PQC_PROOFS); do \
 	  printf '%-68s' "$$source"; \
 	  if out=$$($(FSTAR) $(FSTFLAGS) "$$source" 2>&1); then echo ok; \
 	  else echo FAILED; printf '%s\n' "$$out"; exit 1; fi; \
 	done
 
 verify-pqc:
-	$(FSTAR) --include src src/Tls.PqcHybrid.fst
+	mkdir -p $(CACHE)
+	$(FSTAR) $(FSTFLAGS) $(FST_PQC_INPUT)
+	$(FSTAR) $(FSTFLAGS) $(FST_PQC_CORE)
+	$(FSTAR) $(FSTFLAGS) $(FST_PQC_PROOFS)
 
-verify-shell-tls:
+verify-pqc-abi:
+	$(CARGO_KANI) -Z stubbing --manifest-path shell/Cargo.toml --target-dir _build/kani/pqc-abi \
+	  --bin secure-web-server --harness pqc::verification
+
+verify-shell-tls: verify-pqc-abi
 	mkdir -p _build/kani/input _build/kani/output _build/kani/staging _build/kani/retirement _build/kani/events _build/kani/socket-read _build/kani/credential _build/kani/credential-abi _build/kani/drive-actions _build/kani/action-seal
 	$(KANI) --target-dir _build/kani/input shell/verify/tls_input.rs
 	$(KANI) --target-dir _build/kani/output shell/verify/tls_output.rs
@@ -155,12 +168,13 @@ c:
 	$(KRML) -fstar tools/fstar-krml.sh -I src -tmpdir _build/c \
 	  -bundle 'Http.Server=Http.Server,Http.Parse,Http.Core,Http.Spec' \
 	  -bundle 'Tls.Conn=Tls.Conn,Tls.Server,Tls.Flight,Tls.Kdf,Tls.State,Tls.Crypto,Tls.Hello,Tls.Util' \
+	  -bundle 'Tls.PqcConn=Tls.PqcConn,Tls.PqcServer' -bundle Rust.MlKem768 \
 	  -bundle 'Tls.Credentials=Tls.Credentials' -bundle Tls.ChValid -bundle Hacl.Hash.SHA2 -bundle Hacl.HMAC -bundle Hacl.HKDF -bundle Hacl.Curve25519_51 \
 	  -bundle Hacl.AEAD_Chacha20Poly1305 -bundle Hacl.P256 -bundle EverCrypt.AEAD -skip-compilation -warn-error -1..27 \
-	  $(FST_SOURCES) > _build/krml.log 2>&1 || { cat _build/krml.log; exit 1; }
-	test -f _build/c/Http_Server.c && test -f _build/c/Tls_Credentials.c && test -f _build/c/Tls_Conn.c
+	  $(FST_SOURCES) $(FST_PQC_SOURCES) > _build/krml.log 2>&1 || { cat _build/krml.log; exit 1; }
+	test -f _build/c/Http_Server.c && test -f _build/c/Tls_Credentials.c && test -f _build/c/Tls_Conn.c && test -f $(PQC_SRC)
 	@# warnings are fatal only for OUR code (ghost HACL* spec modules trigger benign ones before being dropped)
-	@! grep -E '^Warning [0-9]+: .*(Tls\.(Util|Credentials|Crypto|Hello|State|Kdf|Flight|Server|Conn)|Http\.(Core|Parse|Server)|Hacl\.(Hash|HMAC|HKDF|Curve|AEAD|P256)|EverCrypt)' _build/krml.log
+	@! grep -E '^Warning [0-9]+: .*(Tls\.(Util|Credentials|Crypto|Hello|State|Kdf|Flight|Server|Conn|Pqc)|Http\.(Core|Parse|Server)|Rust\.MlKem768|Hacl\.(Hash|HMAC|HKDF|Curve|AEAD|P256)|EverCrypt)' _build/krml.log
 	@# HACL* is linked from the vendored upstream C: replace krml's generated stub headers with forwarders
 	rm -f _build/c/internal/Hacl_*.h; mkdir -p _build/c/internal
 	@for h in Hacl_P256 Hacl_Hash_SHA2 Hacl_HMAC Hacl_HKDF Hacl_Curve25519_51 Hacl_AEAD_Chacha20Poly1305; do echo "#include <$$h.h>" > _build/c/internal/$$h.h; done
@@ -168,7 +182,7 @@ c:
 native: c
 	rm -rf _build/native && mkdir -p _build/native
 	cd _build/native && $(CC) $(CFLAGS) $(TRACE_DEBUG) $(addprefix -I$(CURDIR)/,$(CORE_INCLUDE_DIRS)) \
-	  -c $(abspath $(filter-out $(AUTO_CONFIG_SRC),$(CORE_SRC)))
+	  -c $(abspath $(filter-out $(AUTO_CONFIG_SRC),$(CORE_SRC)) $(PQC_SRC))
 	@# Allow the linker to discard the unused feature disablers in the deployment.
 	cd _build/native && $(CC) $(CFLAGS) $(TRACE_DEBUG) $(addprefix -I$(CURDIR)/,$(CORE_INCLUDE_DIRS)) \
 	  -ffunction-sections -c $(abspath $(AUTO_CONFIG_SRC))

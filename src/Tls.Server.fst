@@ -24,20 +24,26 @@ module Spec = Tls.Spec
 
 #set-options "--z3rlimit 300 --fuel 1 --ifuel 1"
 
-(* The current server's ClientHello acceptance policy, before key exchange. *)
-noextract let accepts_client_hello (b:Spec.bytes) (aes:bool) : prop =
+(* Each listener policy admits one group. A hybrid-required listener does
+   not select the classical share even when the client supplies both. *)
+noextract let accepts_hello_for_group (b:Spec.bytes) (aes hybrid:bool) : prop =
   Ch.valid_body b /\ H.client_suite b aes <> 0 /\
   (let offers = H.client_extensions b in
-   offers.tls13 /\ offers.p256_sha256 /\ offers.x25519 <> 0 /\
-   offers.x25519 + 32 <= S.length b /\
+   offers.tls13 /\ offers.p256_sha256 /\
+   (if hybrid then offers.hybrid_group /\ offers.hybrid_share <> 0 /\
+       offers.hybrid_share + 1216 <= S.length b
+    else offers.x25519 <> 0 /\ offers.x25519 + 32 <= S.length b) /\
    (offers.alpn_present ==> offers.http11))
 
+noextract let accepts_client_hello (b:Spec.bytes) (aes:bool) : prop =
+  accepts_hello_for_group b aes false
+
 (* ---- ClientHello validation: returns 0 if acceptable, else a TLS alert description ---- *)
-val check_ch : chb:H.body -> bl:U32.t{U32.v bl = B.length chb} -> pr:H.resb -> aesok:bool
+val check_ch : chb:H.body -> bl:U32.t{U32.v bl = B.length chb} -> pr:H.resb -> aesok:bool -> hybrid:bool
   -> Stack U32.t
      (requires fun h -> B.live h chb /\ B.live h pr /\ B.disjoint chb pr)
      (ensures fun h0 r h1 -> B.modifies (B.loc_buffer pr) h0 h1 /\
-        (U32.v r = 0 <==> accepts_client_hello (B.as_seq h0 chb) aesok) /\
+        (U32.v r = 0 <==> accepts_hello_for_group (B.as_seq h0 chb) aesok hybrid) /\
         (B.get h1 pr 0 == 1ul ==>
           U32.v (B.get h1 pr 6) == H.client_suite (B.as_seq h0 chb) aesok /\
           H.read_extensions h1 pr == H.client_extensions (B.as_seq h0 chb)) /\
@@ -46,9 +52,10 @@ val check_ch : chb:H.body -> bl:U32.t{U32.v bl = B.length chb} -> pr:H.resb -> a
           U32.v bl >= 35 /\ B.get h1 pr 1 == 35ul /\
           U32.v (B.get h1 pr 2) == U8.v (B.get h0 chb 34) /\
           U32.v (B.get h1 pr 2) <= 32 /\ U32.v (B.get h1 pr 1) + U32.v (B.get h1 pr 2) <= U32.v bl /\
-          U32.v (B.get h1 pr 3) + 32 <= U32.v bl))
+          (if hybrid then U32.v (B.get h1 pr 11) + 1216 <= U32.v bl
+           else U32.v (B.get h1 pr 3) + 32 <= U32.v bl)))
 #push-options "--split_queries always"
-let check_ch chb bl pr aesok =
+let check_ch chb bl pr aesok hybrid =
   let h0 = get () in
   H.parse chb bl pr;
   let parsed = get () in
@@ -56,7 +63,10 @@ let check_ch chb bl pr aesok =
   let ok = B.index pr 0ul in
   let so = B.index pr 1ul in
   let sl = B.index pr 2ul in
-  let ks = B.index pr 3ul in
+  let ks = B.index pr (if hybrid then 11ul else 3ul) in
+  let share_len = if hybrid then 1216ul else 32ul in
+  let hybrid_group = B.index pr 12ul in
+  let group_offered = not hybrid || hybrid_group = 1ul in
   let alpn = B.index pr 4ul in
   let alp = B.index pr 5ul in
   let cc0 = B.index pr 6ul in
@@ -72,14 +82,15 @@ let check_ch chb bl pr aesok =
   assert (ok = 1ul ==> U32.v sl <= 32 /\ U32.v so + U32.v sl <= U32.v bl);
   if ok <> 1ul then 50ul
   else if sv <> 1ul then 70ul
-  else if cc = 0ul || sg <> 1ul || ks = 0ul then 40ul
+  else if cc = 0ul || sg <> 1ul || not group_offered || ks = 0ul then 40ul
   else if alp = 1ul && alpn <> 1ul then 120ul
-  else if U32.gt sl 32ul || U32.gt so bl || U32.gt sl (U32.sub bl so) || U32.gt ks bl || U32.gt 32ul (U32.sub bl ks)
+  else if U32.gt sl 32ul || U32.gt so bl || U32.gt sl (U32.sub bl so) || U32.gt ks bl || U32.gt share_len (U32.sub bl ks)
   then 50ul
   else 0ul
 #pop-options
 
-val emit_sh : out:ibuf{B.length out = 20480} -> sh:ibuf{B.length sh = 160} -> shl:U32.t{U32.v shl <= 160} -> ccs:bool
+val emit_sh : out:ibuf{B.length out = 20480} -> sh:ibuf
+  -> shl:U32.t{U32.v shl <= B.length sh /\ U32.v shl <= 1210} -> ccs:bool
   -> Stack U32.t
      (requires fun h -> B.live h out /\ B.live h sh /\ B.disjoint out sh)
      (ensures fun h0 r h1 -> B.modifies (B.loc_buffer out) h0 h1 /\ U32.v r = 5 + U32.v shl + (if ccs then 6 else 0) /\
@@ -193,7 +204,7 @@ let flight_preserves_traffic_state (before after:state_bytes)
 val flight_part :
      st:stb -> tr:trb -> chain:ibuf -> clen:U32.t{U32.v clen = B.length chain /\ U32.v clen <= 12000}
   -> pkey:ibuf{B.length pkey = 32} -> rnd:ibuf{B.length rnd = 96} -> alpn:bool
-  -> out:ibuf{B.length out = 20480} -> pos:U32.t{U32.v pos <= 171}
+  -> out:ibuf{B.length out = 20480} -> pos:U32.t{U32.v pos <= 1221}
   -> Stack U32.t
      (requires fun h -> B.live h st /\ B.live h tr /\ B.live h chain /\ B.live h pkey /\ B.live h rnd /\ B.live h out /\ B.disjoint st tr /\ B.disjoint st chain /\ B.disjoint st pkey /\ B.disjoint st rnd /\ B.disjoint st out /\ B.disjoint tr chain /\ B.disjoint tr pkey /\ B.disjoint tr rnd /\ B.disjoint tr out /\ B.disjoint chain pkey /\ B.disjoint chain rnd /\ B.disjoint chain out /\ B.disjoint pkey rnd /\ B.disjoint pkey out /\ B.disjoint rnd out)
      (ensures fun h0 r h1 -> B.modifies (B.loc_union (B.loc_union (B.loc_buffer st) (B.loc_buffer tr)) (B.loc_buffer out)) h0 h1 /\
@@ -366,6 +377,67 @@ let certify_hello (state:Spec.bytes{S.length state = 512}) (aes alpn:bool)
   FStar.Classical.exists_intro (hello_matches state aes alpn client rnd messages wire) m;
   reveal_opaque (`%established_hello) (established_hello state aes alpn client rnd messages wire)
 
+(* Record the two hello messages, install handshake keys and emit ServerHello. *)
+#push-options "--split_queries always"
+let emit_hello_with_schedule (st:stb) (tr:trb) (out:ibuf{B.length out = 20480})
+    (random:ibuf{B.length random = 96}) (client:ibuf) (len:U32.t{U32.v len = B.length client /\ U32.v len <= 4100})
+    (sid:ibuf) (sid_len:U32.t{U32.v sid_len = B.length sid /\ U32.v sid_len <= 32})
+    (share:ibuf) (share_len:U32.t{U32.v share_len = B.length share /\ (share_len == 32ul \/ share_len == 1120ul)})
+    (shared:ibuf) (secret_len:U32.t{U32.v secret_len = B.length shared /\ (secret_len == 32ul \/ secret_len == 64ul)})
+    (group:U32.t{U32.v group < 65536}) (suite:U32.t{suite == 1ul \/ suite == 3ul})
+  : Stack U32.t
+      (requires fun h -> B.live h st /\ B.live h tr /\ B.live h out /\ B.live h random /\
+        B.live h client /\ B.live h sid /\ B.live h share /\ B.live h shared /\
+        B.disjoint st tr /\ B.disjoint st out /\ B.disjoint st random /\ B.disjoint st client /\
+        B.disjoint st sid /\ B.disjoint st share /\ B.disjoint st shared /\ B.disjoint tr out /\
+        B.disjoint tr random /\ B.disjoint tr client /\ B.disjoint tr sid /\ B.disjoint tr share /\
+        B.disjoint tr shared /\ B.disjoint out random /\ B.disjoint out client /\ B.disjoint out sid /\
+        B.disjoint out share /\ B.disjoint out shared /\ B.disjoint random sid /\ B.disjoint random share /\
+        B.disjoint sid share /\ U8.v (B.get h st (U32.v o_suite)) == U32.v suite)
+      (ensures fun h0 pos h1 ->
+        B.modifies (B.loc_union (B.loc_union (B.loc_buffer st) (B.loc_buffer tr)) (B.loc_buffer out)) h0 h1 /\
+        phase_at h1 st == phase_at h0 st /\ U8.v (B.get h1 st (U32.v o_suite)) == U32.v suite /\
+        stored_trlen (B.as_seq h1 st) == S.length (transcript h1 st tr) /\
+        (let message = Spec.server_hello_for_group (S.slice (B.as_seq h0 random) 0 32) (B.as_seq h0 sid)
+            (4864 + U32.v suite) (U32.v group) (B.as_seq h0 share) in
+         let plain = Spec.server_hello_records message (U32.v sid_len > 0) in
+         let both = S.append (B.as_seq h0 client) message in
+         U32.v pos == S.length plain /\ U32.v pos <= 1221 /\
+         S.slice (B.as_seq h1 out) 0 (U32.v pos) == plain /\
+         transcript h1 st tr == both /\ handshake_schedule (B.as_seq h1 st) (B.as_seq h0 shared) both)) =
+  let initial = get () in
+  push_frame ();
+  let capacity = U32.add 90ul share_len in
+  let hello = B.alloca 0uy capacity in
+  let hello_len = build_sh hello random sid sid_len share share_len (U32.add 4864ul suite) group in
+  let hello_message = B.sub hello 0ul hello_len in
+  let built = get () in
+  assert (B.as_seq built hello_message ==
+    Spec.server_hello_for_group (S.slice (B.as_seq initial random) 0 32) (B.as_seq initial sid)
+      (4864 + U32.v suite) (U32.v group) (B.as_seq initial share));
+  set_trlen st 0ul;
+  let reset = get () in
+  empty_prefix (B.as_seq reset tr);
+  S.append_empty_l (B.as_seq initial client);
+  let first = tr_add st tr client len in
+  let added_client = get () in
+  assert (first /\ transcript added_client st tr == B.as_seq initial client);
+  let second = tr_add st tr hello_message hello_len in
+  let added_hello = get () in
+  assert (second /\ transcript added_hello st tr == S.append (B.as_seq initial client) (B.as_seq built hello_message));
+  assert (phase_at added_hello st == phase_at initial st /\ U8.v (B.get added_hello st (U32.v o_suite)) == U32.v suite);
+  key_sched st tr shared secret_len;
+  let keyed = get () in
+  assert (stored_trlen (B.as_seq keyed st) == S.length (transcript keyed st tr));
+  let pos = emit_sh out hello hello_len (U32.gt sid_len 0ul) in
+  let sent = get () in
+  assert (B.as_seq sent st == B.as_seq keyed st /\ transcript sent st tr == transcript keyed st tr);
+  pop_frame ();
+  let after = get () in
+  assert (B.as_seq after st == B.as_seq keyed st /\ transcript after st tr == transcript keyed st tr /\ B.as_seq after out == B.as_seq sent out);
+  pos
+#pop-options
+
 (* Append both hello messages, derive secrets, and emit the same ServerHello. *)
 private inline_for_extraction
 val complete_hello : st:stb -> tr:trb -> out:ibuf{B.length out = 20480} -> ad:B.buffer U8.t{B.length ad = 2}
@@ -401,49 +473,18 @@ val complete_hello : st:stb -> tr:trb -> out:ibuf{B.length out = 20480} -> ad:B.
 #push-options "--split_queries always"
 let complete_hello st tr out ad rnd chm rlen sidb sl epub shared suite =
   let h0 = get () in
-  push_frame ();
-  set_trlen st 0ul;
-  let h_reset = get () in
-  empty_prefix (B.as_seq h_reset tr);
-  S.append_empty_l (B.as_seq h0 chm);
-  let t1 = tr_add st tr chm rlen in
-  let h_ch = get () in
-  assert (t1 /\ stored_trlen (B.as_seq h_ch st) == U32.v rlen /\ transcript h_ch st tr == B.as_seq h0 chm);
-  let sh = B.alloca 0uy 160ul in
-  let suite_id = U32.add 4864ul (U32.rem suite 4ul) in
-  let shl = build_sh sh rnd sidb sl epub suite_id in
-  let shm = B.sub sh 0ul shl in
-  let h_sh = get () in
-  assert (B.as_seq h_sh shm ==
-    Spec.server_hello (S.slice (B.as_seq h0 rnd) 0 32) (B.as_seq h0 sidb)
-      (U32.v suite_id) (B.as_seq h0 epub));
-  let t2 = tr_add st tr shm shl in
-  let h_schedule = get () in
-  assert (t2);
-  assert (B.get h_schedule st (U32.v o_suite) == B.get h0 st (U32.v o_suite));
-  assert (t1 /\ t2 ==>
-    transcript h_schedule st tr == S.append (B.as_seq h0 chm) (B.as_seq h_sh shm));
-  key_sched st tr shared;
-  let keyed = get () in
-  assert (S.length (transcript keyed st tr) == U32.v rlen + U32.v shl);
-  assert (stored_trlen (B.as_seq keyed st) == S.length (transcript keyed st tr));
-  let pos = emit_sh out sh shl (U32.gt sl 0ul) in
-  let written =
-    if t1 && t2 then begin
-      let h_end = get () in
-      certify_hello (B.as_seq h_end st) (B.get h0 st (U32.v o_aesok) = 1uy) (B.get h0 ad 1 = 1uy)
-        (B.as_seq h0 chm) (B.as_seq h0 rnd)
-        (transcript h_end st tr) (S.slice (B.as_seq h_end out) 0 (U32.v pos))
-        { session_id = B.as_seq h0 sidb; cipher_suite = U32.v suite_id;
-          public_share = B.as_seq h0 epub; shared_secret = B.as_seq h0 shared };
-      pos
-    end else (B.upd ad 0ul 80uy; 0ul) in
+  assert (suite == 1ul \/ suite == 3ul);
+  let pos = emit_hello_with_schedule st tr out rnd chm rlen sidb sl epub 32ul shared 32ul 29ul suite in
   let h_end = get () in
-  pop_frame ();
-  let h_return = get () in
-  assert (B.as_seq h_return st == B.as_seq h_end st /\
-    transcript h_return st tr == transcript h_end st tr /\ B.as_seq h_return out == B.as_seq h_end out);
-  written
+  reveal_opaque (`%Spec.server_hello)
+    (Spec.server_hello (S.slice (B.as_seq h0 rnd) 0 32) (B.as_seq h0 sidb)
+      (4864 + U32.v suite) (B.as_seq h0 epub));
+  certify_hello (B.as_seq h_end st) (B.get h0 st (U32.v o_aesok) = 1uy) (B.get h0 ad 1 = 1uy)
+    (B.as_seq h0 chm) (B.as_seq h0 rnd)
+    (transcript h_end st tr) (S.slice (B.as_seq h_end out) 0 (U32.v pos))
+    { session_id = B.as_seq h0 sidb; cipher_suite = 4864 + U32.v suite;
+      public_share = B.as_seq h0 epub; shared_secret = B.as_seq h0 shared };
+  pos
 #pop-options
 
 (* ClientHello -> (transcript, ServerHello, handshake keys, ServerHello record in out).
@@ -467,11 +508,11 @@ val hello_part :
 let hello_part st tr rnd inp rlen out ad =
   let h0 = get () in
   push_frame ();
-  let pr = B.alloca 0ul 12ul in
+  let pr = B.alloca 0ul 13ul in
   let bl = U32.sub rlen 4ul in
   let chb = B.sub inp 9ul bl in
   let aesb = B.index st o_aesok in
-  let code = check_ch chb bl pr (aesb = 1uy) in
+  let code = check_ch chb bl pr (aesb = 1uy) false in
   let res =
     if code <> 0ul then (B.upd ad 0ul (FStar.Int.Cast.uint32_to_uint8 code); 0ul)
     else begin

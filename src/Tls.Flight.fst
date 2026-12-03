@@ -17,24 +17,29 @@ open Tls.Kdf
 
 #set-options "--z3rlimit 300 --fuel 1 --ifuel 1"
 (* ---- ServerHello ---- *)
-val build_sh : sh:ibuf{B.length sh = 160} -> rnd:ibuf{B.length rnd = 96}
-  -> sidb:ibuf -> sl:U32.t{U32.v sl = B.length sidb /\ U32.v sl <= 32} -> epub:ibuf{B.length epub = 32}
-  -> suite:U32.t{U32.v suite < 65536}
+val build_sh : sh:ibuf -> rnd:ibuf{B.length rnd = 96}
+  -> sidb:ibuf -> sl:U32.t{U32.v sl = B.length sidb /\ U32.v sl <= 32} -> epub:ibuf
+  -> kl:U32.t{U32.v kl = B.length epub /\ (kl == 32ul \/ kl == 1120ul) /\
+      58 + U32.v sl + U32.v kl <= B.length sh}
+  -> suite:U32.t{U32.v suite < 65536} -> group:U32.t{U32.v group < 65536}
   -> Stack U32.t
      (requires fun h -> B.live h sh /\ B.live h rnd /\ B.live h sidb /\ B.live h epub /\ B.disjoint sh rnd /\ B.disjoint sh sidb /\ B.disjoint sh epub /\ B.disjoint rnd sidb /\ B.disjoint rnd epub /\ B.disjoint sidb epub)
-     (ensures fun h0 r h1 -> B.modifies (B.loc_buffer sh) h0 h1 /\ U32.v r = 90 + U32.v sl /\
+     (ensures fun h0 r h1 -> B.modifies (B.loc_buffer sh) h0 h1 /\ U32.v r = 58 + U32.v sl + U32.v kl /\
        S.slice (B.as_seq h1 sh) 0 (U32.v r) ==
-         Spec.server_hello (S.slice (B.as_seq h0 rnd) 0 32) (B.as_seq h0 sidb)
-           (U32.v suite) (B.as_seq h0 epub))
+         Spec.server_hello_for_group (S.slice (B.as_seq h0 rnd) 0 32) (B.as_seq h0 sidb)
+           (U32.v suite) (U32.v group) (B.as_seq h0 epub))
 #push-options "--split_queries always"
-let build_sh sh rnd sidb sl epub suite =
+let build_sh sh rnd sidb sl epub kl suite group =
   let h0 = get () in
+  reveal_opaque (`%Spec.server_hello_for_group)
+    (Spec.server_hello_for_group (S.slice (B.as_seq h0 rnd) 0 32) (B.as_seq h0 sidb)
+      (U32.v suite) (U32.v group) (B.as_seq h0 epub));
   empty_prefix (B.as_seq h0 sh);
   S.append_empty_l (S.create 1 2uy);
   S.lemma_eq_intro (S.slice (B.as_seq h0 sidb) 0 (U32.v sl)) (B.as_seq h0 sidb);
-  S.lemma_eq_intro (S.slice (B.as_seq h0 epub) 0 32) (B.as_seq h0 epub);
+  S.lemma_eq_intro (S.slice (B.as_seq h0 epub) 0 (U32.v kl)) (B.as_seq h0 epub);
   let p = append_u8 sh 0ul 2uy in
-  let p = append_u24 sh p (U32.add 86ul sl) in
+  let p = append_u24 sh p (U32.add (U32.add 54ul sl) kl) in
   let p = append_u16 sh p 771ul in
   let rs = B.sub rnd 0ul 32ul in
   let p = append_buf sh p rs 32ul in
@@ -42,21 +47,15 @@ let build_sh sh rnd sidb sl epub suite =
   let p = append_buf sh p sidb sl in
   let p = append_u16 sh p suite in
   let p = append_u8 sh p 0uy in
-  let p = append_u16 sh p 46ul in
+  let p = append_u16 sh p (U32.add 14ul kl) in
   let p = append_u16 sh p 43ul in
   let p = append_u16 sh p 2ul in
   let p = append_u16 sh p 772ul in
   let p = append_u16 sh p 51ul in
-  let p = append_u16 sh p 36ul in
-  let p = append_u16 sh p 29ul in
-  let p = append_u16 sh p 32ul in
-  let stop = append_buf sh p epub 32ul in
-  let h1 = get () in
-  reveal_opaque (`%Spec.server_hello)
-    (Spec.server_hello (S.slice (B.as_seq h0 rnd) 0 32) (B.as_seq h0 sidb) (U32.v suite) (B.as_seq h0 epub));
-  assert (S.slice (B.as_seq h1 sh) 0 (U32.v stop) ==
-    Spec.server_hello (S.slice (B.as_seq h0 rnd) 0 32) (B.as_seq h0 sidb) (U32.v suite) (B.as_seq h0 epub));
-  stop
+  let p = append_u16 sh p (U32.add 4ul kl) in
+  let p = append_u16 sh p group in
+  let p = append_u16 sh p kl in
+  append_buf sh p epub kl
 #pop-options
 
 (* ---- EncryptedExtensions ---- *)

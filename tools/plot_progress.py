@@ -15,6 +15,8 @@ from matplotlib.lines import Line2D
 
 ROOT = Path(__file__).resolve().parents[1]
 HYBRID_LAYOUT_PROOF = "src/Tls.PqcHybrid.fst"
+HYBRID_FLIGHT_MILESTONE = r"F\* verifies the native hybrid server flight under the ML-KEM primitive contract."
+HYBRID_PROOF_LABELS = ("Native hybrid TLS flight proved", "Hybrid TLS layout proved")
 PROGRESS = re.compile(r"\b\d{1,3}(?:\.\d+)?%\**\s+\((\d+)/(\d+) (?:milestones|modules|tests)\)")
 STATUS_STYLES = {
     "🔴": ("Started", "#b32635", "o"),
@@ -74,6 +76,14 @@ def milestone_credits(readme):
     return credits
 
 
+def hybrid_proof_label(readme, has_layout_proof):
+    if HYBRID_FLIGHT_MILESTONE in readme:
+        return HYBRID_PROOF_LABELS[0]
+    if has_layout_proof:
+        return HYBRID_PROOF_LABELS[1]
+    return None
+
+
 def history(*, committed_only=False):
     current_readme = git("show", "HEAD:README.md") if committed_only else (ROOT / "README.md").read_text(encoding="utf-8")
     credits = milestone_credits(current_readme)
@@ -84,10 +94,8 @@ def history(*, committed_only=False):
         if changed == ["docs/progress.png"]:
             continue
         files = git("ls-tree", "--name-only", commit, "--", "README.md", HYBRID_LAYOUT_PROOF).splitlines()
-        if "README.md" in files:
-            rows = progress(git("show", f"{commit}:README.md"))
-        else:
-            rows = {}
+        readme = git("show", f"{commit}:README.md") if "README.md" in files else ""
+        rows = progress(readme)
         revision = commit[:7]
         for label, point in credits.get(revision, {}).items():
             carried[label] = rows[label], point
@@ -97,13 +105,13 @@ def history(*, committed_only=False):
                 rows[label] = credited
             else:
                 del carried[label]
-        snapshots.append((revision, rows, HYBRID_LAYOUT_PROOF in files))
+        snapshots.append((revision, rows, hybrid_proof_label(readme, HYBRID_LAYOUT_PROOF in files)))
 
     first_recorded = next((i for i, (_, rows, _) in enumerate(snapshots) if rows), len(snapshots))
     snapshots = snapshots[first_recorded:]
     if not committed_only:
         working_tree = progress(current_readme)
-        working_pqc = (ROOT / HYBRID_LAYOUT_PROOF).is_file()
+        working_pqc = hybrid_proof_label(current_readme, (ROOT / HYBRID_LAYOUT_PROOF).is_file())
         if not snapshots or (working_tree, working_pqc) != snapshots[-1][1:]:
             snapshots.append(("Working tree", working_tree, working_pqc))
     return snapshots
@@ -114,7 +122,7 @@ def draw(snapshots, output):
         raise SystemExit("No formalization progress rows in README.md")
     latest = snapshots[-1][1]
     baseline = dict.fromkeys(latest, (0, "", "🔴"))
-    revisions, rows, hybrid_layout_proofs = zip(("0% baseline", baseline, False), *snapshots)
+    revisions, rows, hybrid_proofs = zip(("0% baseline", baseline, None), *snapshots)
 
     figure, axis = plt.subplots(figsize=(11.3, 5.9), facecolor=PAPER)
     figure.subplots_adjust(left=0.085, right=0.680, bottom=0.20, top=0.73)
@@ -136,11 +144,12 @@ def draw(snapshots, output):
     for percent in (0, 25, 50, 75):
         axis.axhline(percent, color="#dde3e7", linewidth=0.8)
 
-    if any(hybrid_layout_proofs):
-        milestone = hybrid_layout_proofs.index(True)
+    hybrid_proof = next((label for label in HYBRID_PROOF_LABELS if label in hybrid_proofs), None)
+    if hybrid_proof:
+        milestone = hybrid_proofs.index(hybrid_proof)
         axis.axvline(milestone, color=PQC_COLOR, linestyle=(0, (3, 4)), alpha=0.5, zorder=1)
         axis.annotate(
-            "Hybrid TLS layout proved", xy=(milestone, 1.0), xycoords=axis.get_xaxis_transform(),
+            hybrid_proof, xy=(milestone, 1.0), xycoords=axis.get_xaxis_transform(),
             xytext=(-14, 13), textcoords="offset points", ha="right", va="bottom",
             fontsize=10, weight="bold", color=PQC_COLOR,
             arrowprops={"arrowstyle": "->", "color": PQC_COLOR, "linewidth": 1.2},

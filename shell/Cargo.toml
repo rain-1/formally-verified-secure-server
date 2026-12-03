@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 libc = "0.2"
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"] }
 
 [profile.release]
 panic = "abort"

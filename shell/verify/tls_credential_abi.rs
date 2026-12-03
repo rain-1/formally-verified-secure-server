@@ -146,6 +146,7 @@ mod deployed {
 
     static mut APPLICATION_INPUT: Option<ApplicationInput> = None;
     static mut ENTROPY_CALLS: u8 = 0;
+    static mut ENTROPY_LENGTH: usize = 96;
     static mut ENTROPY_FAILURE: bool = false;
     static mut ENTROPY_PROBE: (usize, u8) = (0, 0);
     static mut ENTROPY_BUFFER: *const u8 = ptr::null();
@@ -418,7 +419,7 @@ mod deployed {
     }
 
     fn model_fill_random(bytes: &mut [u8]) -> io::Result<()> {
-        assert_eq!(bytes.len(), 96);
+        assert_eq!(bytes.len(), unsafe { ENTROPY_LENGTH });
         unsafe {
             ENTROPY_CALLS += 1;
             if ENTROPY_FAILURE {
@@ -500,6 +501,102 @@ mod deployed {
             state.write(phase);
             result.write_bytes(0, 4);
         }
+    }
+
+    unsafe extern "C" fn model_hybrid_hello(
+        state: *mut u8,
+        transcript: *mut u8,
+        chain: *const u8,
+        len: u32,
+        key: *const u8,
+        random: *const u8,
+        input: *const u8,
+        input_len: u32,
+        out: *mut u8,
+        result: *mut u32,
+    ) {
+        CORE_CALLS += 1;
+        let cut = HANDSHAKE_INPUT.unwrap();
+        let expected = CREDENTIAL;
+        let lengths = INPUT_LENGTHS;
+        let (index, byte) = ENTROPY_PROBE;
+        assert!(ptr::eq(chain, expected.chain) && ptr::eq(key, expected.key));
+        assert_eq!(len as usize, expected.length);
+        assert_eq!(input_len as usize, lengths.0);
+        assert!(ptr::eq(input, cut.wire) && ptr::eq(out, cut.output));
+        assert_eq!(state.read(), 0);
+        assert!(ptr::eq(random, ENTROPY_BUFFER));
+        assert_eq!(random.add(index).read(), byte);
+        check_span_pairs([
+            (state.cast_const(), STATE_LEN),
+            (transcript.cast_const(), TRANSCRIPT_LEN),
+            (chain, len as usize),
+            (key, 32),
+            (random, 128),
+            (input, input_len as usize),
+            (out.cast_const(), RECORD_OUTPUT_CAP),
+            (result.cast::<u8>().cast_const(), size_of::<[u32; 4]>()),
+        ]);
+        state.write(1);
+        result.write(input_len);
+        result.add(1).write(12);
+        result.add(2).write(0);
+        result.add(3).write(0);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    #[kani::stub(crate::linux::fill_random, model_fill_random)]
+    #[kani::stub(Tls_Conn_init, model_init)]
+    #[kani::stub(Tls_PqcConn_input_hello, model_hybrid_hello)]
+    #[kani::stub(Tls_Conn_input, model_input)]
+    #[kani::stub(Lib_Memzero0_memzero0, model_wipe)]
+    fn hybrid_hello_hands_off_all_128_random_bytes_and_checked_spans() {
+        let credentials = Credentials {
+            chain: vec![0; 33],
+            key: Box::new(Secret([0; 32])),
+            aes_ok: false,
+            hybrid_required: true,
+        };
+        let input = [0; crate::tls_input::RECORD_INPUT_CAP];
+        let input_len = kani::any::<usize>();
+        let index = kani::any::<usize>();
+        kani::assume(input_len > 0 && input_len <= input.len() && index < 128);
+        let mut out = [0; RECORD_OUTPUT_CAP];
+        let mut app = [42; 1];
+        unsafe {
+            CREDENTIAL = CredentialCase {
+                chain: credentials.chain.as_ptr(),
+                length: credentials.chain.len(),
+                key: credentials.key.0.as_ptr(),
+                point: None,
+                matches: false,
+                aes: false,
+            };
+            INPUT_LENGTHS = (input_len, app.len());
+            ENTROPY_LENGTH = 128;
+            ENTROPY_PROBE = (index, kani::any());
+            HANDSHAKE_INPUT = Some(HandshakeInput {
+                wire: input.as_ptr(), app: app.as_ptr(), output: out.as_ptr(),
+                probe: 0, marker: 0, phase: 0, next_phase: 1,
+                consumed: input_len as u32, emitted: 12, status: 0,
+            });
+        }
+        let mut state = TlsState::new(&credentials);
+        let mut native = None;
+        let record = state.input(&input[..input_len], &mut out, &mut app, &mut native).unwrap();
+        assert_eq!(record.consumed, input_len);
+        assert_eq!(record.output, 12);
+        assert_eq!(record.app, 0);
+        assert_eq!(app, [42]);
+        assert_eq!(state.phase(), 1);
+        let [consumed, output, app, status] = native.unwrap().words;
+        assert_eq!(consumed, input_len as u32);
+        assert_eq!(output, 12);
+        assert_eq!(app, 0);
+        assert_eq!(status, 0);
+        assert_eq!(unsafe { ENTROPY_CALLS }, 1);
+        assert_eq!(unsafe { CORE_CALLS }, 1);
     }
 
     unsafe extern "C" fn model_seal(
@@ -612,6 +709,7 @@ mod deployed {
             chain: Vec::new(),
             key: Box::new(Secret([0; 32])),
             aes_ok: aes_enabled,
+            hybrid_required: false,
         };
         let mut tls = TlsState {
             credentials: &credentials,

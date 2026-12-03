@@ -42,33 +42,41 @@ noextract let u24_be (v:nat{v < 16777216}) : bytes =
   S.seq_of_list [U8.uint_to_t (v / 65536); U8.uint_to_t ((v / 256) % 256); U8.uint_to_t (v % 256)]
 
 (* RFC 8446 sections 4, 4.1.3, 4.2.1, and 4.2.8. The server emits
-   supported_versions followed by a single X25519 key share. *)
+   supported_versions followed by a single key share. *)
 [@@"opaque_to_smt"]
-noextract let server_hello (random:bytes{S.length random = 32})
+noextract let server_hello_for_group (random:bytes{S.length random = 32})
   (sid:bytes{S.length sid <= 32}) (suite:nat{suite < 65536})
-  (share:bytes{S.length share = 32}) : msg:bytes{S.length msg = 90 + S.length sid} =
+  (group:nat{group < 65536}) (share:bytes{S.length share = 32 \/ S.length share = 1120})
+  : msg:bytes{S.length msg = 58 + S.length sid + S.length share} =
   let sl = S.length sid in
-  let header = S.append (S.create 1 2uy) (u24_be (86 + sl)) in
+  let kl = S.length share in
+  let header = S.append (S.create 1 2uy) (u24_be (54 + sl + kl)) in
   let legacy_version = S.append header (u16_be 771) in
   let random_field = S.append legacy_version random in
   let sid_len = S.append random_field (S.create 1 (U8.uint_to_t sl)) in
   let session = S.append sid_len sid in
   let cipher = S.append session (u16_be suite) in
   let compression = S.append cipher (S.create 1 0uy) in
-  let ext_len = S.append compression (u16_be 46) in
+  let ext_len = S.append compression (u16_be (14 + kl)) in
   let version_type = S.append ext_len (u16_be 43) in
   let version_len = S.append version_type (u16_be 2) in
   let version = S.append version_len (u16_be 772) in
   let share_type = S.append version (u16_be 51) in
-  let share_len = S.append share_type (u16_be 36) in
-  let group = S.append share_len (u16_be 29) in
-  let key_len = S.append group (u16_be 32) in
+  let share_len = S.append share_type (u16_be (4 + kl)) in
+  let selected_group = S.append share_len (u16_be group) in
+  let key_len = S.append selected_group (u16_be kl) in
   S.append key_len share
+
+[@@"opaque_to_smt"]
+noextract let server_hello (random:bytes{S.length random = 32})
+  (sid:bytes{S.length sid <= 32}) (suite:nat{suite < 65536})
+  (share:bytes{S.length share = 32}) : msg:bytes{S.length msg = 90 + S.length sid} =
+  server_hello_for_group random sid suite 29 share
 
 (* RFC 8446 section 5.1 and appendix D.4. The optional compatibility
    message is a separate ChangeCipherSpec record. *)
 [@@"opaque_to_smt"]
-noextract let server_hello_records (hello:bytes{S.length hello <= 160}) (ccs:bool)
+noextract let server_hello_records (hello:bytes{S.length hello <= 1210}) (ccs:bool)
   : records:bytes{S.length records = 5 + S.length hello + (if ccs then 6 else 0)} =
   let header = S.append (S.append (S.create 1 22uy) (u16_be 771)) (u16_be (S.length hello)) in
   let plaintext = S.append header hello in
@@ -175,7 +183,7 @@ noextract let x25519_shared (scalar:bytes{S.length scalar = 32}) (peer:bytes{S.l
 
 let early_secret : bytes = hkdf_extract zeros32 zeros32
 let empty_hash : bytes = sha256 S.empty
-let handshake_secret (shared:bytes{S.length shared = 32}) : b:bytes{S.length b = 32} =
+let handshake_secret (shared:bytes{S.length shared = 32 \/ S.length shared = 64}) : b:bytes{S.length b = 32} =
   hkdf_extract (derive_secret early_secret (lit_bytes "derived") empty_hash) shared
 let master_secret (hs:bytes{S.length hs = 32}) : b:bytes{S.length b = 32} =
   hkdf_extract (derive_secret hs (lit_bytes "derived") empty_hash) zeros32

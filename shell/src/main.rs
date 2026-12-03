@@ -3,6 +3,7 @@ mod connection_events;
 mod core;
 mod credential;
 mod linux;
+mod pqc;
 mod sandbox;
 mod server_loop;
 mod site;
@@ -27,6 +28,7 @@ struct Settings {
     bind: Ipv4Addr,
     port: u16,
     credentials: Option<(PathBuf, PathBuf)>,
+    hybrid_required: bool,
     ids: Option<(u32, u32)>,
 }
 
@@ -43,8 +45,13 @@ impl Settings {
         let mut key = None;
         let mut uid = None;
         let mut gid = None;
+        let mut hybrid_required = false;
         let mut args = env::args_os().skip(1);
         while let Some(flag) = args.next() {
+            if flag == "--tls-require-hybrid" {
+                hybrid_required = true;
+                continue;
+            }
             let value = args
                 .next()
                 .ok_or_else(|| invalid_arg("missing option value"))?;
@@ -88,6 +95,9 @@ impl Settings {
             (None, None) => None,
             _ => return Err(invalid_arg("--tls-chain and --tls-key go together")),
         };
+        if hybrid_required && credentials.is_none() {
+            return Err(invalid_arg("--tls-require-hybrid requires TLS credentials"));
+        }
         let ids = match (uid, gid) {
             (Some(0), _) | (_, Some(0)) => return Err(invalid_arg("refusing uid/gid 0")),
             (Some(uid), Some(gid)) => Some((uid, gid)),
@@ -99,6 +109,7 @@ impl Settings {
             bind,
             port,
             credentials,
+            hybrid_required,
             ids,
         })
     }
@@ -160,14 +171,18 @@ impl ServerIo for LinuxServer<'_> {
 }
 
 fn run(settings: Settings) -> io::Result<()> {
-    let credentials = settings.credentials.map(load_credentials).transpose()?;
-    if let Some(credentials) = &credentials {
+    let mut credentials = settings.credentials.map(load_credentials).transpose()?;
+    if let Some(credentials) = &mut credentials {
+        if settings.hybrid_required {
+            credentials.require_hybrid();
+        }
         let suites = if credentials.aes_ok() {
             "AES-128-GCM and ChaCha20-Poly1305"
         } else {
             "ChaCha20-Poly1305"
         };
-        eprintln!("TLS 1.3 enabled ({suites})");
+        let group = if settings.hybrid_required { "X25519MLKEM768" } else { "X25519" };
+        eprintln!("TLS 1.3 enabled ({group}, {suites})");
     }
     let site = Site::load(&settings.root)?;
     let (table, blob) = site.as_parts();
@@ -204,7 +219,7 @@ fn main() {
     let settings = match Settings::parse() {
         Ok(settings) => settings,
         Err(err) => {
-            eprintln!("{err}\nusage: server --root DIR [--port N] [--bind ADDR] [--uid N --gid N] [--tls-chain FILE --tls-key FILE]");
+            eprintln!("{err}\nusage: server --root DIR [--port N] [--bind ADDR] [--uid N --gid N] [--tls-chain FILE --tls-key FILE [--tls-require-hybrid]]");
             linux::exit(2);
         }
     };

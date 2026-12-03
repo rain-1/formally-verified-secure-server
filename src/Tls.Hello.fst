@@ -4,6 +4,7 @@ module Tls.Hello
    pr[0]=1 ok; [1]=sid_off [2]=sid_len [3]=x25519 share offset (0 if absent)
    [4]=alpn http/1.1 offered [5]=alpn extension present [6]=first supported cipher suite
    [7]=supported_versions has TLS1.3 [8]=sigalgs has ecdsa_secp256r1_sha256
+   [11]=X25519MLKEM768 share offset (0 if absent) [12]=supported_groups has X25519MLKEM768
    All offsets are relative to the ClientHello body (after the 4-byte handshake header). *)
 open FStar.HyperStack.ST
 module B = LowStar.Buffer
@@ -18,13 +19,15 @@ open Tls.Util
 
 #set-options "--z3rlimit 300 --fuel 1 --ifuel 1"
 
-type resb = r:B.buffer U32.t{B.length r = 12}
+type resb = r:B.buffer U32.t{B.length r = 13}
 (* pr[6]=first supported suite in client order (1=AES-128-GCM, 3=ChaCha20-Poly1305, 0=none);
    pr[9]=client offers ChaCha20-Poly1305, pr[10]=client offers AES-128-GCM *)
 type body = b:ibuf{B.length b <= 8192}
 
 type extension_offers = {
   x25519: nat;
+  hybrid_share: nat;
+  hybrid_group: bool;
   http11: bool;
   alpn_present: bool;
   tls13: bool;
@@ -32,10 +35,12 @@ type extension_offers = {
 }
 
 noextract let no_extensions : extension_offers =
-  { x25519 = 0; http11 = false; alpn_present = false; tls13 = false; p256_sha256 = false }
+  { x25519 = 0; hybrid_share = 0; hybrid_group = false;
+    http11 = false; alpn_present = false; tls13 = false; p256_sha256 = false }
 
 noextract let read_extensions (h:HS.mem) (pr:resb) : GTot extension_offers =
-  { x25519 = U32.v (B.get h pr 3); http11 = (B.get h pr 4 = 1ul);
+  { x25519 = U32.v (B.get h pr 3); hybrid_share = U32.v (B.get h pr 11);
+    hybrid_group = (B.get h pr 12 = 1ul); http11 = (B.get h pr 4 = 1ul);
     alpn_present = (B.get h pr 5 = 1ul); tls13 = (B.get h pr 7 = 1ul);
     p256_sha256 = (B.get h pr 8 = 1ul) }
 
@@ -139,33 +144,35 @@ let read_suite_flags b hi i pr =
   if has_u16 b hi i 4867ul then B.upd pr 9ul 1ul else ();
   if has_u16 b hi i 4865ul then B.upd pr 10ul 1ul else ()
 
-(* The first X25519 entry with a complete 32-byte key, within the entries
+(* The first complete key share of the requested group and encoded size,
    reached by following the declared lengths. Zero means no such entry. *)
-noextract let rec x25519_offset (s:S.seq U8.t) (stop:nat{stop <= S.length s})
-    (pos:nat{pos <= stop}) : GTot (r:nat{r = 0 \/ (pos + 4 <= r /\ r + 32 <= stop)})
+noextract let rec key_share_offset (s:S.seq U8.t) (stop:nat{stop <= S.length s})
+    (pos:nat{pos <= stop}) (group size:nat)
+  : GTot (r:nat{r = 0 \/ (pos + 4 <= r /\ r + size <= stop)})
     (decreases (stop - pos)) =
   if pos + 4 > stop then 0
   else
     let key = pos + 4 in
     let len = read_be16 s (pos + 2) in
     if key + len > stop then 0
-    else if read_be16 s pos = 29 && len = 32 then key
-    else x25519_offset s stop (key + len)
+    else if read_be16 s pos = group && len = size then key
+    else key_share_offset s stop (key + len) group size
 
 val scan_ks : b:body -> hi:U32.t{U32.v hi <= B.length b} -> i:U32.t{U32.v i <= U32.v hi}
+  -> group:U32.t -> size:U32.t
   -> Stack U32.t (requires fun h -> B.live h b)
      (ensures fun h0 r h1 -> h0 == h1 /\
-       U32.v r == x25519_offset (B.as_seq h0 b) (U32.v hi) (U32.v i))
+       U32.v r == key_share_offset (B.as_seq h0 b) (U32.v hi) (U32.v i) (U32.v group) (U32.v size))
      (decreases (U32.v hi - U32.v i))
-let rec scan_ks b hi i =
+let rec scan_ks b hi i group size =
   if U32.lt (U32.sub hi i) 4ul then 0ul
   else begin
     let g = rd16 b i in
     let l = rd16 b (U32.add i 2ul) in
     let d = U32.add i 4ul in
     if U32.gt l (U32.sub hi d) then 0ul
-    else if g = 29ul && l = 32ul then d
-    else scan_ks b hi (U32.add d l)
+    else if g = group && l = size then d
+    else scan_ks b hi (U32.add d l) group size
   end
 
 noextract let http11_name : l:S.seq U8.t{S.length l = 8} =
@@ -229,10 +236,18 @@ noextract let inspect_extension (s:S.seq U8.t) (typ:nat) (start:nat)
     if len >= 2 && read_be16 s start + 2 = len && offers_word s stop (start + 2) 1027
     then { offers with p256_sha256 = true }
     else offers
+  else if typ = 10 then
+    if len >= 2 && read_be16 s start + 2 = len && len % 2 = 0 &&
+       offers_word s stop (start + 2) 4588
+    then { offers with hybrid_group = true }
+    else offers
   else if typ = 51 then
     if len >= 2 && read_be16 s start + 2 = len then
-      let key = x25519_offset s stop (start + 2) in
-      if key <> 0 then { offers with x25519 = key } else offers
+      let x25519 = key_share_offset s stop (start + 2) 29 32 in
+      let hybrid = key_share_offset s stop (start + 2) 4588 1216 in
+      { offers with
+        x25519 = (if x25519 <> 0 then x25519 else offers.x25519);
+        hybrid_share = (if hybrid <> 0 then hybrid else offers.hybrid_share) }
     else offers
   else if typ = 16 then
     { offers with alpn_present = true;
@@ -291,12 +306,22 @@ let do_ext b typ d l pr =
         if has_u16 b e (U32.add d 2ul) 1027ul then B.upd pr 8ul 1ul else ()
       end else ()
     end else ()
+  end else if typ = 10ul then begin
+    if U32.gte l 2ul && U32.rem l 2ul = 0ul then begin
+      let ll = rd16 b d in
+      if U32.add ll 2ul = l then begin
+        if has_u16 b e (U32.add d 2ul) 4588ul then B.upd pr 12ul 1ul else ()
+      end else ()
+    end else ()
   end else if typ = 51ul then begin
     if U32.gte l 2ul then begin
       let ll = rd16 b d in
       if U32.add ll 2ul = l then begin
-        let off = scan_ks b e (U32.add d 2ul) in
-        if off <> 0ul then B.upd pr 3ul off else ()
+        let start = U32.add d 2ul in
+        let x25519 = scan_ks b e start 29ul 32ul in
+        let hybrid = scan_ks b e start 4588ul 1216ul in
+        if x25519 <> 0ul then B.upd pr 3ul x25519 else ();
+        if hybrid <> 0ul then B.upd pr 11ul hybrid else ()
       end else ()
     end else ()
   end else if typ = 16ul then begin
@@ -436,5 +461,6 @@ let parse b bl pr =
   B.upd pr 0ul 1ul;
   B.upd pr 1ul z; B.upd pr 2ul z; B.upd pr 3ul z; B.upd pr 4ul z; B.upd pr 5ul z;
   B.upd pr 6ul z; B.upd pr 7ul z; B.upd pr 8ul z; B.upd pr 9ul z; B.upd pr 10ul z;
+  B.upd pr 11ul z; B.upd pr 12ul z;
   let grammar_ok = Ch.check b bl in
   if not grammar_ok then B.upd pr 0ul 0ul else parse_framed b bl pr
