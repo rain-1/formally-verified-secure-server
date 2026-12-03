@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# Native TLS 1.3 interoperability. Requires OpenSSL 3.5 or later.
+# Native TLS 1.3 interoperability. Requires OpenSSL 3.5 or later. Also uses Go when available.
 set -euo pipefail
 export LC_ALL=C
 cd "$(dirname "$0")/.."
+
+if ! tls_groups=$(openssl list -tls-groups -tls1_3 2>/dev/null) ||
+   [[ ":$tls_groups:" != *:X25519MLKEM768:* ]]; then
+    printf 'Native hybrid TLS tests require OpenSSL 3.5 or later with X25519MLKEM768 support\n' >&2
+    exit 1
+fi
 
 work=$(mktemp -d)
 server_pid=
@@ -63,7 +69,7 @@ for groups in X25519 '*X25519:X25519MLKEM768'; do
 done
 
 # RFC 10024 requires illegal_parameter for either invalid component.
-python3 - "$port" <<'PY'
+python3 - "$port" <<'PY' || { cat "$work/server.log" >&2; exit 1; }
 import socket
 import sys
 
@@ -103,4 +109,17 @@ for name, kem_key, x25519_share in cases:
             raise SystemExit(f"{name}: expected fatal illegal_parameter, received {alert.hex()}")
 PY
 
+if command -v go >/dev/null && GOTOOLCHAIN=local go doc crypto/tls.X25519MLKEM768 >/dev/null 2>&1; then
+    if ! GOTOOLCHAIN=local timeout 60 go run test/pqc-client.go "127.0.0.1:$port" "$work/cert.pem"; then
+        cat "$work/server.log" >&2
+        exit 1
+    fi
+else
+    printf 'Skipped Go interoperability check (Go 1.24 or later with X25519MLKEM768 required)\n'
+fi
+
+if ! kill -0 "$server_pid" 2>/dev/null; then
+    cat "$work/server.log" >&2
+    exit 1
+fi
 printf 'Native X25519MLKEM768 served HTTP with %s and rejected missing or invalid shares\n' "${suites[*]}"

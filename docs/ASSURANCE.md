@@ -55,7 +55,7 @@ verified flight builder to request signatures over IPC.
 
 What exists and what it costs, honestly ranked by value for this project:
 
-1. **Differential and sanitizer tests:** `make test-matrix` runs the full socket suite with the Rust shell while varying the C core's optimization from `-O0` to `-O3` and `-Os`. It also runs a build with ASan/UBSan instrumentation in the C core. `make fuzz` exercises `Http_Server_handle` and `Tls_Conn_input` in-process for 500,000 iterations by default, checking sanitizer cleanliness and output bounds.
+1. **Differential and sanitizer tests.** `make test-matrix` runs the socket suite and hybrid interoperability against C builds from `-O0` to `-O3` and `-Os`, then runs both suites with ASan/UBSan instrumentation in the C core. It also checks hybrid TLS in the static release build. `make test-pqc` runs the hybrid checks on both release builds using OpenSSL and, when supported, Go. `make fuzz` exercises `Http_Server_handle` and `Tls_Conn_input` in-process for 500,000 iterations by default, checking sanitizer cleanliness and output bounds.
 2. **Verified compiler (medium):** compile the extracted C with **CompCert** (proved semantics-preserving to assembly).
    HACL*/EverCrypt document this path; it removes gcc from the TCB for our code (not for the Vale assembly, which is
    verified separately). Costs: CompCert licensing for non-research use, slower code, and the shell must stay in its C subset.

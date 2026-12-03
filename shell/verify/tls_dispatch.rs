@@ -233,7 +233,7 @@ where
 #[kani::stub(crate::linux::fill_random, model_fill_random)]
 #[kani::stub(Lib_Memzero0_memzero0, model_wipe)]
 #[kani::stub(Tls_Conn_init, model_init)]
-#[kani::stub(Tls_Conn_input, model_flight_and_incomplete_record)]
+#[kani::stub(Tls_ReceiveAbi_input, model_flight_and_incomplete_record)]
 #[kani::stub(TlsState::seal, unexpected_seal)]
 #[kani::stub(TlsState::close, unexpected_close)]
 #[kani::stub(crate::core::request, unexpected_parse)]

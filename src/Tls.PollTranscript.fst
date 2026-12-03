@@ -243,14 +243,15 @@ private noextract let check_terminal_boundary (#at:nat) (#after:Reactor.state)
 
 (* Consume exactly one guard and operation per driving step. The step's
    certificate establishes the invariant for checking the next callback. *)
-noextract let rec build_wake_transcript (aes:bool) (#at:nat) (#before:Reactor.state)
+noextract let rec build_wake_transcript (aes:bool) (#site:Http.http_site) (#at:nat) (#before:Reactor.state)
     (prior:Reactor.observations at before)
     (expected:Snapshot.iteration{(Reactor.driving before || Poll.parked before) ==> Snapshot.agrees prior expected})
     (stage:Epoch.epoch) (current:Epoch.invariant aes prior stage)
     (completed:Reactor.dispatch_outcome) (reports:list action_report)
-    (retained:option Poll.boundary_view) (observe_native:Operation.observe_native_action aes)
-    (observe_http:Operation.observe_http_call)
-  : GTot (option (wake_transcript aes observe_http.site prior expected stage completed reports retained))
+    (retained:option Poll.boundary_view) (position:nat)
+    (observe_native:(nat -> GTot (Operation.observe_native_action aes)))
+    (observe_http:(nat -> GTot (http:Operation.observe_http_call{http.site == site})))
+  : GTot (option (wake_transcript aes site prior expected stage completed reports retained))
     (decreases reports) =
   match reports with
   | [] ->
@@ -262,13 +263,14 @@ noextract let rec build_wake_transcript (aes:bool) (#at:nat) (#before:Reactor.st
         match check_observed_guard prior expected head.guard with
         | None -> None
         | Some guard ->
-            (match Operation.check_operation_callback #at before guard.snapshot completed head.operation observe_http with
+            (match Operation.check_operation_callback #at before guard.snapshot completed head.operation
+                     (observe_http position) with
              | None -> None
              | Some measured ->
                  let decoded = Operation.decode_operation before prior guard.snapshot measured in
                  let evidence : option (Operation.operation_native_report aes prior stage decoded) =
                    if Operation.needs_native_report decoded then
-                     (match observe_native prior guard.snapshot completed measured decoded stage current with
+                     (match observe_native position prior guard.snapshot completed measured decoded stage current with
                       | None -> None
                       | Some proved -> Some (Some proved))
                    else Some None in
@@ -280,8 +282,8 @@ noextract let rec build_wake_transcript (aes:bool) (#at:nat) (#before:Reactor.st
                         let next = Reactor.advance prior decoded.observed_at decoded.transition in
                         let invariant = Epoch.check_step aes prior decoded.observed_at decoded.transition current
                           checked.step_certificate in
-                        (match build_wake_transcript aes next decoded.following checked.result_epoch invariant
-                                 completed tail retained observe_native observe_http with
+                        (match build_wake_transcript aes #site next decoded.following checked.result_epoch invariant
+                                 completed tail retained (position + 2) observe_native observe_http with
                          | None -> None
                          | Some rest -> Some (record_action aes prior head.guard guard #completed measured
                              decoded stage checked rest))

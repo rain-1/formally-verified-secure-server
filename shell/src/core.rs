@@ -24,7 +24,7 @@ extern "C" {
         result: *mut u32,
     );
     fn Tls_Conn_init(state: *mut u8, aes_ok: u8);
-    fn Tls_Conn_input(
+    fn Tls_ReceiveAbi_input(
         state: *mut u8,
         transcript: *mut u8,
         chain: *const u8,
@@ -38,7 +38,7 @@ extern "C" {
         app_cap: u32,
         result: *mut u32,
     );
-    fn Tls_PqcConn_input_hello(
+    fn Tls_ReceiveAbi_input_hello(
         state: *mut u8,
         transcript: *mut u8,
         chain: *const u8,
@@ -51,7 +51,7 @@ extern "C" {
         result: *mut u32,
     );
     fn Tls_Conn_seal_app(state: *mut u8, plain: *const u8, len: u32, out: *mut u8) -> u32;
-    fn Tls_Conn_close_notify(state: *mut u8, out: *mut u8) -> u32;
+    fn Tls_ReceiveAbi_close_notify(state: *mut u8, out: *mut u8) -> u32;
     fn Tls_Credentials_matches(key: *const u8, point: *const u8, len: u32) -> bool;
     fn EverCrypt_AutoConfig2_init();
     fn EverCrypt_AutoConfig2_has_aesni() -> bool;
@@ -249,7 +249,7 @@ impl<'cred> TlsState<'cred> {
             // mutable borrows enforce the core's buffer-disjointness requirements.
             unsafe {
                 if hybrid_hello {
-                    Tls_PqcConn_input_hello(
+                    Tls_ReceiveAbi_input_hello(
                         state.0.as_mut_ptr(),
                         transcript.as_mut_ptr(),
                         credentials.chain.as_ptr(),
@@ -262,7 +262,7 @@ impl<'cred> TlsState<'cred> {
                         result.as_mut_ptr(),
                     );
                 } else {
-                    Tls_Conn_input(
+                    Tls_ReceiveAbi_input(
                         state.0.as_mut_ptr(),
                         transcript.as_mut_ptr(),
                         credentials.chain.as_ptr(),
@@ -327,7 +327,7 @@ impl<'cred> TlsState<'cred> {
     ) -> io::Result<usize> {
         // The output is disjoint from the state and has at least 24 bytes.
         let plaintext = self.phase() == 0;
-        let n = unsafe { Tls_Conn_close_notify(self.state.0.as_mut_ptr(), out.as_mut_ptr()) };
+        let n = unsafe { Tls_ReceiveAbi_close_notify(self.state.0.as_mut_ptr(), out.as_mut_ptr()) };
         *native = Some(n);
         let n = n as usize;
         let valid = if plaintext {

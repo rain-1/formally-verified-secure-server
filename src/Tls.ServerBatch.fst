@@ -6,9 +6,12 @@ module Http = Tls.HttpTrace
 module Operation = Tls.ActionEpoch
 module List = FStar.List.Tot
 module Loop = Tls.ServerLoop
+module Abi = Tls.ReceiveAbi
+module Native = Tls.NativeReceive
 module Poll = Tls.ReactorPoll
 module PollEpoch = Tls.PollEpoch
 module Reactor = Tls.Reactor
+module Response = Tls.ResponseEpoch
 module Security = Tls.SecurityTrace
 module Seq = FStar.Seq
 module Snapshot = Tls.ReactorSnapshot
@@ -282,6 +285,34 @@ let live_callback_stream (beginning:wake_callback begin_callback)
   wake_callback_at beginning.token beginning.raw_mask (BeginReport beginning.observation) ::
   read_callback_prefix reading body
 
+private let first_operation_position (beginning:nat) (has_read:bool) : Tot nat =
+  beginning + (if has_read then 3 else 2)
+
+private let rec operation_in_body (token:U64.t) (mask:U32.t) (reports:list Transcript.action_report)
+    (tail:list dispatch_callback) (index:nat)
+  : Lemma (ensures (
+      match List.nth reports index with
+      | None -> True
+      | Some row -> List.nth (body_callbacks token mask reports tail) (index + index + 1) ==
+          Some (wake_callback_at token mask (OperationReport row.operation))))
+    (decreases reports) =
+  match reports with
+  | [] -> ()
+  | _ :: rest -> if index > 0 then operation_in_body token mask rest tail (index - 1)
+
+let operation_in_callback_stream (beginning:wake_callback begin_callback)
+    (reading:option (wake_callback Transcript.read_callback)) (reports:list Transcript.action_report)
+    (completed:wake_callback complete_callback) (table:Loop.dispatch_report) (index:nat)
+  : Lemma (match List.nth reports index with
+      | None -> True
+      | Some row ->
+          List.nth (live_callback_stream beginning reading reports completed table)
+            (first_operation_position 0 (Some? reading) + index + index) ==
+          Some (wake_callback_at beginning.token beginning.raw_mask (OperationReport row.operation))) =
+  operation_in_body beginning.token beginning.raw_mask reports
+    [wake_callback_at completed.token completed.raw_mask (CompleteReport completed.observation); TableCallback table] index;
+  match reading with | None -> () | Some _ -> ()
+
 let names_notification (#payload:Type0) (id:pos) (mask:U32.t) (sample:wake_callback payload)
   : Tot bool =
   U64.v sample.token = id && U32.v sample.raw_mask = U32.v mask
@@ -501,13 +532,64 @@ noextract noeq type native_observers (aes:bool) = {
   http: Operation.observe_http_call;
 }
 
+noextract noeq type positioned_native_observers (aes:bool) = {
+  site: Http.http_site;
+  observe_at: position:nat -> GTot (native:native_observers aes{native.http.site == site});
+}
+
+noextract noeq type captured_call =
+  | CapturedReceive of Abi.receive_call
+  | CapturedSeal of Response.measured_seal_call
+  | CapturedClose of Response.measured_close_call
+  | CapturedHttp of Http.measured_http_call
+
+noextract noeq type positioned_capture = {
+  callback_position: nat;
+  call: captured_call;
+}
+
+noextract noeq type captured_calls = {
+  captured_site: Http.http_site;
+  capture_at: position:nat -> GTot (option (entry:positioned_capture{entry.callback_position == position}));
+}
+
+(* Each raw operation row selects one captured call. The action and HTTP
+   checkers still compare its inputs and results with the callback. *)
+noextract let observers_from_captures (aes:bool) (captures:captured_calls)
+  : GTot (positioned:positioned_native_observers aes{positioned.site == captures.captured_site}) =
+  { site = captures.captured_site;
+    observe_at = (fun position ->
+      let captured = match captures.capture_at position with
+        | None -> None | Some entry -> Some entry.call in
+      let http : Operation.observe_http_call = {
+        site = captures.captured_site;
+        measure = (fun request ->
+          match captured with
+          | Some (CapturedHttp call) ->
+              if Http.http_call_site call = captures.captured_site && Seq.eq (Http.http_offered_request call) request then (
+                Seq.lemma_eq_elim (Http.http_offered_request call) request;
+                Some call
+              ) else None
+          | _ -> None);
+      } in
+      { receive = (fun _ live sample ->
+          match captured with
+          | Some (CapturedReceive call) ->
+              if sample.input_phase <> 0 || Operation.phase0_callback_matches live.wire live.request sample call
+              then Native.classical_receive call
+              else None
+          | _ -> None);
+        seal = (fun _ _ _ -> match captured with | Some (CapturedSeal call) -> Some call | _ -> None);
+        close = (fun _ _ -> match captured with | Some (CapturedClose call) -> Some call | _ -> None);
+        http }) }
+
 noextract type observe_socket_callbacks (aes:bool) =
   before:Loop.loop_state aes -> id:pos -> mask:U32.t -> GTot (list dispatch_callback)
 
 (* The stream supplies all callback data. Each action is checked in the
    state reached by the preceding callbacks. *)
-noextract let check_socket_callback_stream (aes:bool) (before:Loop.loop_state aes)
-    (id:pos) (mask:U32.t) (stream:list dispatch_callback) (native:native_observers aes)
+noextract let check_socket_callback_stream_at (aes:bool) (before:Loop.loop_state aes)
+    (id:pos) (mask:U32.t) (stream:list dispatch_callback) (position:nat) (native:positioned_native_observers aes)
   : GTot (checked:option (Loop.observed_dispatch aes before id mask){
       match checked with
       | None -> True
@@ -543,26 +625,44 @@ noextract let check_socket_callback_stream (aes:bool) (before:Loop.loop_state ae
                let resumed = Reactor.advance saved.observed at first in
                let saved_invariant = Epoch.check_poll_history aes saved.history saved.reports in
                let invariant = Epoch.check_step aes saved.observed at first saved_invariant start.opening.notification in
-               let observe_native : Operation.observe_native_action aes =
+               let observe_native (position:nat) : GTot (Operation.observe_native_action aes) =
+                 let calls = native.observe_at position in
                  fun #time #state prior view completed sample decoded stage current ->
-                   Operation.observe_action_from_native aes native.receive native.seal native.close #time #state
+                   Operation.observe_action_from_native aes calls.receive calls.seal calls.close #time #state
                      prior view completed sample decoded stage current in
-               (match Transcript.build_wake_transcript aes resumed start.opening.starting_view saved.stage invariant
-                        reports.completed.observation.outcome reports.actions start.retained observe_native native.http with
+               let observe_http (position:nat) : GTot (http:Operation.observe_http_call{http.site == native.site}) =
+                 (native.observe_at position).http in
+               let first_operation = first_operation_position position (Some? reports.opening_read) in
+               (match Transcript.build_wake_transcript aes #(native.site) resumed start.opening.starting_view saved.stage invariant
+                        reports.completed.observation.outcome reports.actions start.retained first_operation observe_native observe_http with
                 | None -> None
                 | Some trace -> check_transcript_dispatch aes before id mask saved stream reports start trace))
 
+noextract let check_socket_callback_stream (aes:bool) (before:Loop.loop_state aes)
+    (id:pos) (mask:U32.t) (stream:list dispatch_callback) (native:native_observers aes) =
+  check_socket_callback_stream_at aes before id mask stream 0
+    {site = native.http.site; observe_at = (fun _ -> native)}
+
 (* An invalid callback stream contributes neither a table update nor a
    security-log entry. The caller still owns the state of the earlier events. *)
+noextract let apply_socket_callback_stream_at (aes:bool) (before:Loop.loop_state aes)
+    (id:pos) (mask:U32.t) (stream:list dispatch_callback) (position:nat) (native:positioned_native_observers aes)
+  : GTot (accepted:bool & after:Loop.loop_state aes{
+      match check_socket_callback_stream_at aes before id mask stream position native with
+      | None -> not accepted /\ after == before
+      | Some witness -> accepted /\ after == Loop.apply_dispatch_report aes id mask before witness}) =
+  match check_socket_callback_stream_at aes before id mask stream position native with
+  | None -> (| false, before |)
+  | Some witness -> (| true, Loop.apply_dispatch_report aes id mask before witness |)
+
 noextract let apply_socket_callback_stream (aes:bool) (before:Loop.loop_state aes)
     (id:pos) (mask:U32.t) (stream:list dispatch_callback) (native:native_observers aes)
   : GTot (accepted:bool & after:Loop.loop_state aes{
       match check_socket_callback_stream aes before id mask stream native with
       | None -> not accepted /\ after == before
       | Some witness -> accepted /\ after == Loop.apply_dispatch_report aes id mask before witness}) =
-  match check_socket_callback_stream aes before id mask stream native with
-  | None -> (| false, before |)
-  | Some witness -> (| true, Loop.apply_dispatch_report aes id mask before witness |)
+  apply_socket_callback_stream_at aes before id mask stream 0
+    {site = native.http.site; observe_at = (fun _ -> native)}
 
 noextract type batch_result (aes:bool) (prefix:list raw_event) =
   (handled:list raw_event & remaining:list raw_event{prefix == List.append handled remaining} &

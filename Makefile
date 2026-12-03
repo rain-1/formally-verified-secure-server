@@ -1,6 +1,6 @@
 # Targets:
 #   make verify   verify all F* sources
-#   make verify-pqc   verify the native X25519MLKEM768 handshake and wire layout
+#   make verify-pqc   verify the native X25519MLKEM768 handshake and peer agreement
 #   make verify-pqc-abi   verify the Rust ML-KEM adapter with Kani
 #   make verify-shell-tls   verify Rust TLS ingress, queued writes, and startup credentials with Kani
 #   make verify-shell-dispatch   check the bounded TLS wake and writable resumption harness
@@ -9,6 +9,8 @@
 #   make verify-aes-backend-deployment   check the linked AES-GCM initialization boundary
 #   make c        extract verified code to C (_build/c)
 #   make server   build the server binary
+#   make test-pqc test native hybrid TLS on the dynamic and static release binaries
+#   make test-matrix test runtime behavior across C optimization levels and with sanitizers
 #   make timing   measure compiled TLS crypto paths
 #   make ct-trace check secret-derived branches and addresses with Memcheck
 E := $(CURDIR)/.toolchain/everparse/everparse
@@ -33,10 +35,11 @@ MODS := Tls.Spec Http.Spec Http.Core Http.Parse Http.Server \
         Hacl.Hash.SHA2 Hacl.HMAC Hacl.HKDF Hacl.Curve25519_51 Hacl.AEAD_Chacha20Poly1305 Hacl.P256 EverCrypt.AEAD \
         Tls.Util Tls.Credentials Tls.Crypto Tls.ChValid Tls.Hello Tls.State Tls.Kdf Tls.Flight Tls.Server Tls.Conn
 FST_SOURCES := $(addprefix src/,$(addsuffix .fst,$(MODS)))
-FST_PQC_SOURCES := src/Rust.MlKem768.fst src/Tls.PqcHybrid.fst src/Tls.PqcServer.fst src/Tls.PqcConn.fst
+FST_PQC_SOURCES := src/Rust.MlKem768.fst src/Tls.PqcHybrid.fst src/Tls.PqcServer.fst src/Tls.PqcConn.fst src/Tls.ReceiveAbi.fst
 FST_PQC_INPUT := $(addprefix src/,Tls.Spec.fst Tls.Hello.fst Tls.Kdf.fst)
 FST_PQC_CORE := $(addprefix src/,Tls.Flight.fst Tls.Server.fst Tls.Conn.fst)
-FST_PQC_PROOFS := $(FST_PQC_SOURCES) src/Tls.PqcFinished.fst
+FST_PQC_PEER := src/Tls.PqcPeerWire.fst src/Tls.PqcPeer.fst src/Tls.PqcReceive.fst
+FST_PQC_PROOFS := src/Tls.PqcFinished.fst $(FST_PQC_PEER)
 FST_AES_MODEL := src/Tls.ByteXor.fst src/Tls.AesCounter.fst src/Tls.AesGcm.fsti src/Tls.AesGcm.fst
 FST_PROOFS := src/Tls.Sequence.fst src/Tls.ReceiveHistory.fst src/Tls.SocketIngress.fst src/Tls.SocketEgress.fst \
   src/Tls.ResponseChunk.fst src/Tls.ReplyRetirement.fst src/Tls.ConnectionLifetime.fst \
@@ -84,15 +87,15 @@ HACL_SRC := $(addprefix csrc/hacl/,Hacl_AEAD_Chacha20Poly1305.c Hacl_Bignum256.c
   EverCrypt_AEAD.c EverCrypt_Chacha20Poly1305.c EverCrypt_Poly1305.c Vale.c) $(AUTO_CONFIG_SRC) \
   csrc/hacl/aesgcm-x86_64-linux.S csrc/hacl/cpuid-x86_64-linux.S csrc/hacl/poly1305-x86_64-linux.S
 CORE_SRC := _build/c/Http_Server.c _build/c/Tls_Credentials.c _build/c/Tls_Conn.c csrc/everparse/ClientHello.c csrc/everparse/ch_check.c $(HACL_SRC)
-PQC_SRC := _build/c/Tls_PqcConn.c
+PQC_SRC := _build/c/Tls_PqcConn.c _build/c/Tls_ReceiveAbi.c
 CORE_INCLUDE_DIRS := _build/c csrc/hacl csrc/krml csrc/everparse
 RUST_LINK := $(RUST_LIBS) $(addprefix -C link-arg=,$(LDFLAGS))
 export PATH := $(E)/bin:$(PATH)
 
-.PHONY: verify verify-pqc verify-pqc-abi verify-shell-tls verify-shell-dispatch verify-shell-table verify-aes-backend verify-aes-backend-deployment c native server server-static test-matrix fuzz timing ct-trace clean
+.PHONY: verify verify-pqc verify-pqc-abi verify-shell-tls verify-shell-dispatch verify-shell-table verify-aes-backend verify-aes-backend-deployment c native server server-static test-pqc test-matrix fuzz timing ct-trace clean
 verify:
 	@mkdir -p $(CACHE)
-	@for source in $(VALE_SOURCES) $(FST_AES_MODEL) $(FST_SOURCES) $(FST_PROOFS) $(FST_PQC_PROOFS); do \
+	@for source in $(VALE_SOURCES) $(FST_AES_MODEL) $(FST_SOURCES) $(FST_PQC_SOURCES) $(FST_PROOFS) $(FST_PQC_PROOFS); do \
 	  printf '%-68s' "$$source"; \
 	  if out=$$($(FSTAR) $(FSTFLAGS) "$$source" 2>&1); then echo ok; \
 	  else echo FAILED; printf '%s\n' "$$out"; exit 1; fi; \
@@ -102,7 +105,10 @@ verify-pqc:
 	mkdir -p $(CACHE)
 	$(FSTAR) $(FSTFLAGS) $(FST_PQC_INPUT)
 	$(FSTAR) $(FSTFLAGS) $(FST_PQC_CORE)
-	$(FSTAR) $(FSTFLAGS) $(FST_PQC_PROOFS)
+	$(FSTAR) $(FSTFLAGS) $(FST_PQC_SOURCES) src/Tls.PqcFinished.fst
+	@for source in $(FST_PQC_PEER); do \
+	  $(FSTAR) $(FSTFLAGS) "$$source" || exit 1; \
+	done
 
 verify-pqc-abi:
 	$(CARGO_KANI) -Z stubbing --manifest-path shell/Cargo.toml --target-dir _build/kani/pqc-abi \
@@ -168,13 +174,13 @@ c:
 	$(KRML) -fstar tools/fstar-krml.sh -I src -tmpdir _build/c \
 	  -bundle 'Http.Server=Http.Server,Http.Parse,Http.Core,Http.Spec' \
 	  -bundle 'Tls.Conn=Tls.Conn,Tls.Server,Tls.Flight,Tls.Kdf,Tls.State,Tls.Crypto,Tls.Hello,Tls.Util' \
-	  -bundle 'Tls.PqcConn=Tls.PqcConn,Tls.PqcServer' -bundle Rust.MlKem768 \
+	  -bundle 'Tls.PqcConn=Tls.PqcConn,Tls.PqcServer' -bundle 'Tls.ReceiveAbi=Tls.ReceiveAbi' -bundle Rust.MlKem768 \
 	  -bundle 'Tls.Credentials=Tls.Credentials' -bundle Tls.ChValid -bundle Hacl.Hash.SHA2 -bundle Hacl.HMAC -bundle Hacl.HKDF -bundle Hacl.Curve25519_51 \
 	  -bundle Hacl.AEAD_Chacha20Poly1305 -bundle Hacl.P256 -bundle EverCrypt.AEAD -skip-compilation -warn-error -1..27 \
 	  $(FST_SOURCES) $(FST_PQC_SOURCES) > _build/krml.log 2>&1 || { cat _build/krml.log; exit 1; }
-	test -f _build/c/Http_Server.c && test -f _build/c/Tls_Credentials.c && test -f _build/c/Tls_Conn.c && test -f $(PQC_SRC)
+	@for source in _build/c/Http_Server.c _build/c/Tls_Credentials.c _build/c/Tls_Conn.c $(PQC_SRC); do test -f "$$source" || exit 1; done
 	@# warnings are fatal only for OUR code (ghost HACL* spec modules trigger benign ones before being dropped)
-	@! grep -E '^Warning [0-9]+: .*(Tls\.(Util|Credentials|Crypto|Hello|State|Kdf|Flight|Server|Conn|Pqc)|Http\.(Core|Parse|Server)|Rust\.MlKem768|Hacl\.(Hash|HMAC|HKDF|Curve|AEAD|P256)|EverCrypt)' _build/krml.log
+	@! grep -E '^Warning [0-9]+: .*(Tls\.(Util|Credentials|Crypto|Hello|State|Kdf|Flight|Server|Conn|Pqc|ReceiveAbi)|Http\.(Core|Parse|Server)|Rust\.MlKem768|Hacl\.(Hash|HMAC|HKDF|Curve|AEAD|P256)|EverCrypt)' _build/krml.log
 	@# HACL* is linked from the vendored upstream C: replace krml's generated stub headers with forwarders
 	rm -f _build/c/internal/Hacl_*.h; mkdir -p _build/c/internal
 	@for h in Hacl_P256 Hacl_Hash_SHA2 Hacl_HMAC Hacl_HKDF Hacl_Curve25519_51 Hacl_AEAD_Chacha20Poly1305; do echo "#include <$$h.h>" > _build/c/internal/$$h.h; done
@@ -198,17 +204,26 @@ server-static: native
 	  -C target-feature=+crt-static $(RUST_LINK)
 	cp _build/rust-static/release/secure-web-server $(STATIC_OUT)
 
-# differential testing: same sources, different optimization levels (+sanitizers), same test suite
+# native hybrid interoperability on both release binaries
+test-pqc: server server-static
+	BIN="$(OUT)" test/pqc-native.sh
+	BIN="$(STATIC_OUT)" test/pqc-native.sh
+
+# differential testing: the same runtime suites across optimization levels and C sanitizers
 test-matrix:
 	@mkdir -p _build
 	@for o in -O0 -O1 -O2 -O3 -Os; do echo "=== $$o"; \
 	  $(MAKE) -s server OPT=$$o OUT=_build/server$$o > _build/matrix-build.log 2>&1 || { cat _build/matrix-build.log; exit 1; }; \
 	  BIN=_build/server$$o test/run.sh > _build/matrix-test.log 2>&1 || { cat _build/matrix-test.log; exit 1; }; \
-	  tail -1 _build/matrix-test.log; done
+	  tail -1 _build/matrix-test.log; \
+	  BIN=_build/server$$o test/pqc-native.sh || exit 1; done
+	@echo "=== Static release"; $(MAKE) -s server-static > _build/matrix-build.log 2>&1 || { cat _build/matrix-build.log; exit 1; }
+	BIN="$(STATIC_OUT)" test/pqc-native.sh
 	@echo "=== ASan+UBSan -O1"; $(MAKE) -s server OPT="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined" \
 	  RUST_LIBS="-l dylib=asan -l dylib=ubsan" OUT=_build/server-asan > _build/matrix-build.log 2>&1 || { cat _build/matrix-build.log; exit 1; }; \
 	  ASAN_OPTIONS=detect_leaks=0 BIN=_build/server-asan test/run.sh > _build/matrix-test.log 2>&1 || { cat _build/matrix-test.log; exit 1; }; \
 	  tail -1 _build/matrix-test.log
+	ASAN_OPTIONS=detect_leaks=0 BIN=_build/server-asan test/pqc-native.sh
 
 # in-process fuzzing of the extracted entry points under ASan+UBSan
 fuzz: c

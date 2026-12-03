@@ -2435,17 +2435,25 @@ fn server_loop_reports_waits_and_shutdown_in_execution_order() {
         InvalidCount,
     }
 
-    struct LoopSocket<'a>(&'a Cell<usize>);
+    struct LoopSocket<'a> {
+        dropped: &'a Cell<usize>,
+        read_prefix: bool,
+    }
 
     impl Drop for LoopSocket<'_> {
         fn drop(&mut self) {
-            self.0.set(self.0.get() + 1);
+            self.dropped.set(self.dropped.get() + 1);
         }
     }
 
     impl Read for LoopSocket<'_> {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            unreachable!("the loop does not drive an ignored event or an abandoned suffix")
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            if self.read_prefix {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.read_prefix = true;
+            output[0] = WIRE[0];
+            Ok(1)
         }
     }
 
@@ -2474,7 +2482,13 @@ fn server_loop_reports_waits_and_shutdown_in_execution_order() {
         origin: u128,
     }
 
-    const READY: [(u64, u32); 3] = [(LISTENER, EPOLL_READ), (1, 0), (u64::MAX, EPOLL_READ)];
+    const READY: [(u64, u32); 5] = [
+        (LISTENER, EPOLL_READ),
+        (1, 0),
+        (u64::MAX, EPOLL_READ),
+        (1, EPOLL_READ),
+        (1, EPOLL_READ),
+    ];
 
     impl<'a> ServerIo for LoopIo<'a> {
         type Socket = LoopSocket<'a>;
@@ -2506,7 +2520,10 @@ fn server_loop_reports_waits_and_shutdown_in_execution_order() {
             let accepted = self.accepts.replace(self.accepts.get() + 1);
             let limit = if self.end == End::RegisterError { 2 } else { 1 };
             Ok(if accepted < limit {
-                AcceptedSocket::Socket(LoopSocket(self.dropped))
+                AcceptedSocket::Socket(LoopSocket {
+                    dropped: self.dropped,
+                    read_prefix: false,
+                })
             } else {
                 AcceptedSocket::QueueDrained
             })
@@ -2547,6 +2564,7 @@ fn server_loop_reports_waits_and_shutdown_in_execution_order() {
         (End::RegisterError, Some(io::ErrorKind::ConnectionRefused)),
         (End::InvalidCount, Some(io::ErrorKind::InvalidData)),
     ] {
+        credentials.inputs.set(0);
         let dropped = Cell::new(0);
         let io = LoopIo {
             end,
@@ -2567,7 +2585,8 @@ fn server_loop_reports_waits_and_shutdown_in_execution_order() {
             Some(&credentials),
             &mut storage,
             &mut scratch,
-            |event| {
+            |position, event| {
+                assert_eq!(position, Some(trace.len() as u128));
                 trace.push(match event {
                     ServerObservation::Started {
                         entries,
@@ -2626,12 +2645,43 @@ fn server_loop_reports_waits_and_shutdown_in_execution_order() {
                                 ..
                             },
                     }) => "complete",
+                    ServerObservation::Socket(SocketPollObservation::Wake {
+                        id: 1,
+                        mask: EPOLL_READ,
+                        observation,
+                    }) => match observation {
+                        DispatchObservation::Begin { .. } => "read begin",
+                        DispatchObservation::Drive(DriveObservation::Read { read, .. }) => {
+                            assert_eq!(read.pending, Some(&WIRE[..1]));
+                            "read"
+                        }
+                        DispatchObservation::Drive(DriveObservation::Iteration {
+                            action: DriveAction::ReceiveTls, ..
+                        }) => "receive guard",
+                        DispatchObservation::Drive(DriveObservation::ReceiveTls {
+                            native,
+                            result: Ok(ReceiveStep::NeedMore),
+                            ..
+                        }) => {
+                            assert_native_input(native, 1, [0; 4]);
+                            "native receive"
+                        }
+                        DispatchObservation::Complete {
+                            outcome: DispatchOutcome::InterestUnchanged, ..
+                        } => "read complete",
+                        other => panic!("unexpected readable wake: {other:?}"),
+                    },
                     ServerObservation::Socket(SocketPollObservation::Table(report)) => {
                         assert_eq!((report.live_before, report.live_after), (1, 1));
                         match report.id {
-                            1 => {
+                            1 if report.mask == 0 => {
                                 assert_eq!(report.outcome, Some(DispatchOutcome::Ignored));
                                 "live table"
+                            }
+                            1 => {
+                                assert_eq!(report.mask, EPOLL_READ);
+                                assert_eq!(report.outcome, Some(DispatchOutcome::InterestUnchanged));
+                                "read table"
                             }
                             u64::MAX => {
                                 assert_eq!(report.outcome, None);
@@ -2675,16 +2725,21 @@ fn server_loop_reports_waits_and_shutdown_in_execution_order() {
             },
         );
         assert_eq!(outcome.err().map(|err| err.kind()), error);
+        let normal_prefix = [
+            "start", "ready", "accept", "drained", "begin", "complete", "live table", "stale table",
+            "read begin", "read", "receive guard", "native receive", "read complete", "read table",
+            "read begin", "read", "receive guard", "native receive", "read complete", "read table",
+        ];
+        let suffix = if matches!(end, End::Stop | End::WaitError) {
+            assert_eq!(&trace[..normal_prefix.len()], normal_prefix);
+            assert_eq!(credentials.inputs.get(), 2);
+            &trace[normal_prefix.len()..]
+        } else {
+            assert_eq!(credentials.inputs.get(), 0);
+            &trace[..]
+        };
         let expected: &[&str] = match end {
             End::Stop => &[
-                "start",
-                "ready",
-                "accept",
-                "drained",
-                "begin",
-                "complete",
-                "live table",
-                "stale table",
                 "timer",
                 "idle",
                 "empty",
@@ -2695,14 +2750,6 @@ fn server_loop_reports_waits_and_shutdown_in_execution_order() {
                 "drop",
             ],
             End::WaitError => &[
-                "start",
-                "ready",
-                "accept",
-                "drained",
-                "begin",
-                "complete",
-                "live table",
-                "stale table",
                 "timer",
                 "idle",
                 "bad wait",
@@ -2719,7 +2766,7 @@ fn server_loop_reports_waits_and_shutdown_in_execution_order() {
             ],
             End::InvalidCount => &["start", "ready", "shutdown"],
         };
-        assert_eq!(trace, expected);
+        assert_eq!(suffix, expected);
     }
 }
 

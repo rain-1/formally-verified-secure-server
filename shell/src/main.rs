@@ -211,7 +211,7 @@ fn run(settings: Settings) -> io::Result<()> {
         credentials.as_ref(),
         &mut events,
         &mut scratch.0,
-        |_| {},
+        |_, _| {},
     )
 }
 

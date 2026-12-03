@@ -68,6 +68,7 @@ Requires Rust/Cargo and GCC on x86-64 Linux.
 scripts/setup-toolchain.sh
 make verify server
 test/run.sh
+make test-pqc
 make test-matrix fuzz
 ```
 
@@ -75,4 +76,6 @@ Run `make verify-shell-tls` with Kani 0.68.0 to check Rust socket reads, TLS ing
 
 Deployment uses `make server-static`, the [certificate preparation tool](tools/prepare-cert.py), and the [example systemd unit](deploy/secure-web-server.service).
 
-Add `--tls-require-hybrid` to a TLS server command to require native `X25519MLKEM768` key exchange. F\* verifies the native hybrid server flight under the ML-KEM primitive contract. The listener uses ECDSA P-256 certificates. Run `test/pqc-native.sh` against the built server with OpenSSL 3.5 or newer. [Proof scope](docs/PROOFS.md#hybrid-tls-layout-model)
+Add `--tls-require-hybrid` to a TLS server command to require native `X25519MLKEM768` key exchange. F\* verifies the native hybrid server flight under the ML-KEM primitive contract. The listener uses ECDSA P-256 certificates. Run `make test-pqc` to check both release builds. `make test-matrix` also exercises hybrid TLS at each C optimization level and under the C sanitizers. These tests require OpenSSL 3.5 or newer with `X25519MLKEM768` support and also run an independent Go client when available. [Proof scope](docs/PROOFS.md#hybrid-tls-layout-model)
+
+[The swarm and the hybrid handshake](docs/SWARM.md)

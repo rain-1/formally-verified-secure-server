@@ -56,7 +56,7 @@ unsafe extern "C" fn close(state: *mut u8, out: *mut u8) -> u32 {
 #[kani::unwind(2)]
 #[kani::stub(crate::core::Lib_Memzero0_memzero0, crate::core::model_wipe)]
 #[kani::stub(TlsState::input, input)]
-#[kani::stub(crate::core::Tls_Conn_close_notify, close)]
+#[kani::stub(crate::core::Tls_ReceiveAbi_close_notify, close)]
 #[kani::stub(Record::consume, crate::core::model_consume_counts)]
 fn receive_action_observes_the_committed_spans() {
     // The ABI harness proves the input wrapper and the compaction harness

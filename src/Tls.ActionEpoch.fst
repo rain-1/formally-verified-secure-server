@@ -3,6 +3,7 @@ module Tls.ActionEpoch
 module Accept = Tls.AcceptWake
 module App = Tls.ApplicationDriver
 module AppReceive = Tls.ApplicationReceiveEpoch
+module Abi = Tls.ReceiveAbi
 module B = LowStar.Buffer
 module Driver = Tls.DriverProgress
 module Epoch = Tls.ConnectionEpoch
@@ -996,8 +997,47 @@ noextract let native_receive_for_callback (aes:bool) (#now:nat)
     Some (| (| decoded.destination, decoded.transition |), final, transferred |)
   ) else None
 
+(* Both phase-0 entry points report these spans through the same Rust
+   callback. The hybrid entry point has no native application buffer. *)
+noextract let phase0_callback_matches (wire request:Seq.seq U8.t)
+    (sample:receive_callback) (captured:Abi.receive_call) : GTot bool =
+  match sample.native_input with
+  | None -> false
+  | Some words ->
+      let input = captured.input in
+      let actual_wire = B.as_seq input.before input.wire in
+      let closed = Abi.receive_after captured in
+      let consumed = U32.v (B.get input.after input.result 0) in
+      let emitted =
+        match Abi.close_word captured with
+        | None -> U32.v (B.get input.after input.result 1)
+        | Some word -> U32.v word in
+      let capacity_matches =
+        match input.mode with
+        | Abi.Records app -> words.application_capacity = B.length app
+        | Abi.HybridHello -> true in
+      if Seq.length actual_wire = 0 || consumed > Seq.length actual_wire || emitted > B.length input.output then false
+      else
+        match decode_native_counts words with
+        | None -> false
+        | Some counts ->
+            let terminal = counts.disposition <> ContinueRecord in
+            let outcome = if consumed = 0 then IncompleteReceive else Received counts emitted in
+            State.phase_at input.before input.state = 0uy && sample.input_phase = 0 &&
+            sample.next_phase = U8.v (State.phase_at closed input.state) &&
+            sample.input_suite = Prefix.native_cipher_suite input.before input.state &&
+            sample.next_suite = Prefix.native_cipher_suite closed input.state &&
+            sample.initial_gate && sample.next_gate = not terminal && sample.close_queued = terminal &&
+            capacity_matches && words.application_capacity + Seq.length request = 8192 &&
+            words = Native.input_call_report_at input.after input.result (B.length input.wire) words.application_capacity &&
+            words.delivered_word = 0ul && sample.received = outcome &&
+            sample.fallback_close_word = Abi.close_word captured && fallback_close_agrees sample &&
+            Seq.eq wire actual_wire && Seq.eq sample.wire_after (Seq.slice actual_wire consumed (Seq.length actual_wire)) &&
+            Seq.eq sample.request_after request && Seq.length sample.appended = 0 &&
+            Seq.eq sample.queued_output (Seq.slice (B.as_seq closed input.output) 0 emitted)
+
 noextract type observe_receive_call =
-  State.state_bytes -> Seq.seq U8.t -> Native.input_call_report -> GTot (option Native.measured_receive_call)
+  State.state_bytes -> Snapshot.iteration -> receive_callback -> GTot (option Native.measured_receive_call)
 
 #push-options "--z3rlimit 600"
 private noextract let certify_captured_receive (aes:bool) (measure:observe_receive_call) (#now:nat)
@@ -1033,7 +1073,7 @@ private noextract let certify_captured_receive (aes:bool) (measure:observe_recei
       (match Epoch.native_snapshot stage with
        | None -> None
        | Some expected_state ->
-           (match measure expected_state live.wire words with
+           (match measure expected_state live sample with
             | None -> None
             | Some captured ->
                 let input = captured.input in

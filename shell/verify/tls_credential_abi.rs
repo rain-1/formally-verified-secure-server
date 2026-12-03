@@ -129,6 +129,19 @@ mod deployed {
     }
 
     static mut HANDSHAKE_INPUT: Option<HandshakeInput> = None;
+
+    #[derive(Clone, Copy)]
+    struct HybridHandoff {
+        state: *const u8,
+        transcript: *const u8,
+        state_at: usize,
+        transcript_at: usize,
+        state_byte: u8,
+        transcript_byte: u8,
+    }
+
+    static mut HYBRID_HANDOFF: Option<HybridHandoff> = None;
+
     #[derive(Clone, Copy)]
     struct ApplicationInput {
         state: *const u8,
@@ -469,6 +482,13 @@ mod deployed {
             assert!(ptr::eq(app, handshake.app));
             assert!(ptr::eq(out, handshake.output));
             assert_eq!(state.read(), handshake.phase);
+            if let Some(handoff) = HYBRID_HANDOFF {
+                assert_eq!(handshake.phase, 1);
+                assert!(ptr::eq(state, handoff.state));
+                assert!(ptr::eq(transcript, handoff.transcript));
+                assert_eq!(state.add(handoff.state_at).read(), handoff.state_byte);
+                assert_eq!(transcript.add(handoff.transcript_at).read(), handoff.transcript_byte);
+            }
             if handshake.probe < input_len as usize {
                 assert_eq!(input.add(handshake.probe).read(), handshake.marker);
             }
@@ -537,6 +557,12 @@ mod deployed {
             (out.cast_const(), RECORD_OUTPUT_CAP),
             (result.cast::<u8>().cast_const(), size_of::<[u32; 4]>()),
         ]);
+        if let Some(handoff) = HYBRID_HANDOFF {
+            assert!(ptr::eq(state, handoff.state));
+            assert!(ptr::eq(transcript, handoff.transcript));
+            state.add(handoff.state_at).write(handoff.state_byte);
+            transcript.add(handoff.transcript_at).write(handoff.transcript_byte);
+        }
         state.write(1);
         result.write(input_len);
         result.add(1).write(12);
@@ -546,33 +572,45 @@ mod deployed {
 
     #[kani::proof]
     #[kani::unwind(12)]
+    #[kani::stub(crate::credential::leaf_p256_point, model_leaf_point)]
     #[kani::stub(crate::linux::fill_random, model_fill_random)]
+    #[kani::stub(Tls_Credentials_matches, model_key_check)]
+    #[kani::stub(aes_backend_available, model_backend)]
     #[kani::stub(Tls_Conn_init, model_init)]
-    #[kani::stub(Tls_PqcConn_input_hello, model_hybrid_hello)]
-    #[kani::stub(Tls_Conn_input, model_input)]
+    #[kani::stub(Tls_ReceiveAbi_input_hello, model_hybrid_hello)]
+    #[kani::stub(Tls_ReceiveAbi_input, model_input)]
     #[kani::stub(Lib_Memzero0_memzero0, model_wipe)]
     fn hybrid_hello_hands_off_all_128_random_bytes_and_checked_spans() {
-        let credentials = Credentials {
-            chain: vec![0; 33],
-            key: Box::new(Secret([0; 32])),
-            aes_ok: false,
-            hybrid_required: true,
-        };
+        let chain = vec![0; 33];
+        let key = Box::new(Secret([0; 32]));
+        unsafe {
+            CREDENTIAL = CredentialCase {
+                chain: chain.as_ptr(),
+                length: chain.len(),
+                key: key.0.as_ptr(),
+                point: Some((0, 33)),
+                matches: true,
+                aes: kani::any(),
+            };
+        }
+        let mut credentials = Credentials::new(chain, key).unwrap();
+        credentials.require_hybrid();
         let input = [0; crate::tls_input::RECORD_INPUT_CAP];
         let input_len = kani::any::<usize>();
         let index = kani::any::<usize>();
         kani::assume(input_len > 0 && input_len <= input.len() && index < 128);
         let mut out = [0; RECORD_OUTPUT_CAP];
         let mut app = [42; 1];
+        let mut state = TlsState::new(&credentials);
         unsafe {
-            CREDENTIAL = CredentialCase {
-                chain: credentials.chain.as_ptr(),
-                length: credentials.chain.len(),
-                key: credentials.key.0.as_ptr(),
-                point: None,
-                matches: false,
-                aes: false,
-            };
+            HYBRID_HANDOFF = Some(HybridHandoff {
+                state: state.state.0.as_ptr(),
+                transcript: state.transcript.as_ptr(),
+                state_at: kani::any_where(|&at| 0 < at && at < STATE_LEN),
+                transcript_at: kani::any_where(|&at| at < TRANSCRIPT_LEN),
+                state_byte: kani::any(),
+                transcript_byte: kani::any(),
+            });
             INPUT_LENGTHS = (input_len, app.len());
             ENTROPY_LENGTH = 128;
             ENTROPY_PROBE = (index, kani::any());
@@ -582,7 +620,6 @@ mod deployed {
                 consumed: input_len as u32, emitted: 12, status: 0,
             });
         }
-        let mut state = TlsState::new(&credentials);
         let mut native = None;
         let record = state.input(&input[..input_len], &mut out, &mut app, &mut native).unwrap();
         assert_eq!(record.consumed, input_len);
@@ -590,13 +627,42 @@ mod deployed {
         assert_eq!(record.app, 0);
         assert_eq!(app, [42]);
         assert_eq!(state.phase(), 1);
-        let [consumed, output, app, status] = native.unwrap().words;
+        let [consumed, output, delivered, status] = native.unwrap().words;
         assert_eq!(consumed, input_len as u32);
         assert_eq!(output, 12);
-        assert_eq!(app, 0);
+        assert_eq!(delivered, 0);
         assert_eq!(status, 0);
         assert_eq!(unsafe { ENTROPY_CALLS }, 1);
         assert_eq!(unsafe { CORE_CALLS }, 1);
+
+        // A modeled Finished consumes the original native state and transcript.
+        let finished_len: usize = kani::any_where(|&len| (58..=16645).contains(&len));
+        unsafe {
+            INPUT_LENGTHS = (finished_len, app.len());
+            ENTROPY_PROBE = (kani::any_where(|&at| at < 96), 0);
+            HANDSHAKE_INPUT = Some(HandshakeInput {
+                wire: input.as_ptr(),
+                app: app.as_ptr(),
+                output: out.as_ptr(),
+                probe: 0,
+                marker: 0,
+                phase: 1,
+                next_phase: 2,
+                consumed: finished_len as u32,
+                emitted: 0,
+                status: 0,
+            });
+        }
+        let record = state
+            .input(&input[..finished_len], &mut out, &mut app, &mut native)
+            .unwrap();
+        assert_eq!((record.consumed, record.output, record.app), (finished_len, 0, 0));
+        let [consumed, output, delivered, status] = native.unwrap().words;
+        assert_eq!((consumed, output, delivered, status), (finished_len as u32, 0, 0, 0));
+        assert_eq!(app, [42]);
+        assert_eq!(state.phase(), 2);
+        assert_eq!(unsafe { ENTROPY_CALLS }, 1);
+        assert_eq!(unsafe { CORE_CALLS }, 2);
     }
 
     unsafe extern "C" fn model_seal(
@@ -788,7 +854,7 @@ mod deployed {
     #[kani::stub(Lib_Memzero0_memzero0, model_wipe)]
     #[kani::stub(Tls_Conn_init, model_init)]
     #[kani::stub(Tls_Conn_seal_app, model_seal)]
-    #[kani::stub(Tls_Conn_close_notify, model_close)]
+    #[kani::stub(Tls_ReceiveAbi_close_notify, model_close)]
     fn output_wrappers_pass_exact_spans_and_check_reported_lengths() {
         let chain = vec![0; 33];
         let key = Box::new(Secret([0; 32]));
@@ -861,7 +927,7 @@ mod deployed {
     #[kani::stub(aes_backend_available, model_backend)]
     #[kani::stub(Lib_Memzero0_memzero0, model_wipe)]
     #[kani::stub(Tls_Conn_init, model_init)]
-    #[kani::stub(Tls_Conn_input, model_input)]
+    #[kani::stub(Tls_ReceiveAbi_input, model_input)]
     fn startup_and_tls_use_the_same_credential() {
         let length: usize = kani::any();
         kani::assume(length <= MAX_CHAIN + 1);
@@ -922,8 +988,8 @@ mod deployed {
     #[kani::stub(aes_backend_available, model_backend)]
     #[kani::stub(Lib_Memzero0_memzero0, model_wipe)]
     #[kani::stub(Tls_Conn_init, model_init)]
-    #[kani::stub(Tls_Conn_input, model_application_input)]
-    #[kani::stub(Tls_Conn_close_notify, model_application_close)]
+    #[kani::stub(Tls_ReceiveAbi_input, model_application_input)]
+    #[kani::stub(Tls_ReceiveAbi_close_notify, model_application_close)]
     #[kani::stub(Record::consume, model_consume_counts)]
     fn application_receive_abi_projects_the_checked_native_result() {
         use crate::socket_io::{process_tls_input, ReceiveSpans, ReceiveStep, TlsOutput};
@@ -1090,8 +1156,8 @@ mod deployed {
     #[kani::stub(aes_backend_available, model_backend)]
     #[kani::stub(Lib_Memzero0_memzero0, model_wipe)]
     #[kani::stub(Tls_Conn_init, model_init)]
-    #[kani::stub(Tls_Conn_input, model_input)]
-    #[kani::stub(Tls_Conn_close_notify, model_close)]
+    #[kani::stub(Tls_ReceiveAbi_input, model_input)]
+    #[kani::stub(Tls_ReceiveAbi_close_notify, model_close)]
     #[kani::stub(Record::consume, model_consume_counts)]
     fn readable_handshake_dispatch_reaches_the_abi_with_the_assembled_input() {
         use crate::connection_events::{drive_socket_read, DriveAction, DriveProgress};

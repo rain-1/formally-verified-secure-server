@@ -317,7 +317,7 @@ noextract let modeled_client_finished (model:handshake_model) (wire:Spec.bytes) 
         S.slice p 4 36 == Spec.finished_verify model.client_handshake (Spec.sha256 model.server_transcript) /\
         inner_type p 36 22uy))
 
-private let ready_for_modeled_finished (h:HS.mem) (st:stb) (model:handshake_model)
+let ready_for_modeled_finished (h:HS.mem) (st:stb) (model:handshake_model)
     (wire:Spec.bytes{S.length wire >= 5})
   : Lemma
       (requires waiting_for_finished (B.as_seq h st) model /\ record_backend_available model.suite /\
@@ -554,7 +554,7 @@ noextract let server_sequence (state:state_bytes) : record_sequence = S.slice st
 noextract let application_state (state:state_bytes) (model:handshake_model) : prop =
   application_epochs state model (client_sequence state) (server_sequence state)
 
-private let initial_application_epochs (state:state_bytes) (model:handshake_model)
+let initial_application_epochs (state:state_bytes) (model:handshake_model)
   : Lemma (requires connected state model)
           (ensures application_epochs state model sequence_zero sequence_zero) =
   installed_epoch_key state 136 168 180 model.suite model.client_application;

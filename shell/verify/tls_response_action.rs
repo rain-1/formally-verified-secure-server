@@ -216,7 +216,7 @@ unsafe fn close_notify(state: *mut u8, wire: *mut u8) -> u32 {
 #[kani::proof]
 #[kani::unwind(2)]
 #[kani::stub(crate::core::Lib_Memzero0_memzero0, crate::core::model_wipe)]
-#[kani::stub(crate::core::Tls_Conn_close_notify, close_notify)]
+#[kani::stub(crate::core::Tls_ReceiveAbi_close_notify, close_notify)]
 fn retirement_action_reports_its_exact_close_result() {
     let pending: usize = kani::any();
     let consumed: usize = kani::any();

@@ -72,12 +72,19 @@ impl<'cred, S: ConnectionSocket> ServerLoop<'cred, S> {
         credentials: Option<&'cred Credentials>,
         storage: &mut [I::Event; POLL_BATCH_CAP],
         scratch: &mut [u8; MAX_PLAINTEXT],
-        mut observe: impl FnMut(ServerObservation<'_, I::Event>),
+        mut observe: impl FnMut(Option<u128>, ServerObservation<'_, I::Event>),
     ) -> io::Result<()> {
+        // Observations after the last representable position carry None.
+        let mut position = Some(0u128);
+        let mut report = |observation: ServerObservation<'_, I::Event>| {
+            let current = position;
+            position = position.and_then(|value| value.checked_add(1));
+            observe(current, observation);
+        };
         let mut next = 1;
         let mut swept = io.now();
         let (entries, blob) = site.as_parts();
-        observe(ServerObservation::Started {
+        report(ServerObservation::Started {
             entries,
             blob,
             tls_aes: credentials.map(Credentials::aes_ok),
@@ -88,11 +95,11 @@ impl<'cred, S: ConnectionSocket> ServerLoop<'cred, S> {
                 let count = match io.wait(storage) {
                     Ok(count) => count,
                     Err(error) => {
-                        observe(ServerObservation::WaitFailed(&error));
+                        report(ServerObservation::WaitFailed(&error));
                         return Err(error);
                     }
                 };
-                observe(ServerObservation::WaitReady { storage, count });
+                report(ServerObservation::WaitReady { storage, count });
                 let ready = poll_event_prefix(storage, count).ok_or(io::ErrorKind::InvalidData)?;
                 run_poll_batch(ready.iter().map(I::notice), |target| match target {
                     PollTarget::Listener => admit_ready(
@@ -101,9 +108,9 @@ impl<'cred, S: ConnectionSocket> ServerLoop<'cred, S> {
                         || io.accept(),
                         |socket, id, interest| io.register(socket, id, interest),
                         |socket| Box::new(Connection::new(socket, credentials)),
-                        |report| {
-                            observe(ServerObservation::Admission(
-                                report.map(|connection| connection.tls_boundary(site)),
+                        |admission| {
+                            report(ServerObservation::Admission(
+                                admission.map(|connection| connection.tls_boundary(site)),
                             ));
                         },
                     ),
@@ -115,35 +122,35 @@ impl<'cred, S: ConnectionSocket> ServerLoop<'cred, S> {
                             site,
                             scratch,
                             |socket, interest| io.modify(socket, id, interest),
-                            |report| observe(ServerObservation::Socket(report)),
+                            |socket| report(ServerObservation::Socket(socket)),
                         );
                         Ok(())
                     }
                 })?;
                 let now = io.now();
-                observe(ServerObservation::Timer(now));
+                report(ServerObservation::Timer(now));
                 if sweep_due(now, swept) {
                     swept = now;
                     sweep_idle(
                         &mut self.live,
                         now,
                         |conn| conn.activity(),
-                        |report| {
-                            observe(ServerObservation::Idle(report));
+                        |idle| {
+                            report(ServerObservation::Idle(idle));
                         },
                     );
                 }
             }
-            observe(ServerObservation::StopRequested);
+            report(ServerObservation::StopRequested);
             Ok(())
         })();
         let sampled_at = io.now();
-        observe(ServerObservation::Shutdown {
+        report(ServerObservation::Shutdown {
             success: result.is_ok(),
             sampled_at,
         });
-        shutdown_live(&mut self.live, sampled_at, |report| {
-            observe(ServerObservation::Dropped(report));
+        shutdown_live(&mut self.live, sampled_at, |dropped| {
+            report(ServerObservation::Dropped(dropped));
         });
         result
     }
