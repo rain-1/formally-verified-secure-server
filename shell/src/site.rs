@@ -1,5 +1,6 @@
 use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
+use std::collections::TryReserveError;
 use std::io::{self, Read};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
@@ -7,10 +8,78 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::ptr::NonNull;
 
+#[cfg(kani)]
+#[path = "../verify/site_loader.rs"]
+mod loader_proof;
+
+/// Directories deeper than this below the root are not entered.
+const MAX_DEPTH: usize = 16;
+/// Every key is shorter than this many bytes.
+const KEY_LIMIT: usize = 1024;
+/// Every key and body offset ends at or below this bound.
+const BLOB_LIMIT: u64 = 0x7fff_ffff;
+
 pub struct Site {
     // Four words per file: key offset and length, then body offset and length.
     entries: Vec<u32>,
     blob: Vec<u8>,
+}
+
+/// Descriptor-relative directory access used by the loader. `Directory` is
+/// the production implementation; the proof supplies a modeled tree.
+trait Tree: Sized {
+    type Name;
+    type Entry;
+    type Error: From<SnapshotError>;
+    fn name_bytes(name: &Self::Name) -> &[u8];
+    /// Take ownership of an opened directory entry and start reading it.
+    fn enter(entry: Self::Entry) -> Result<Self, Self::Error>;
+    fn next(&mut self) -> Result<Option<Self::Name>, Self::Error>;
+    /// The entry's file type without following a final symlink.
+    fn kind(&self, name: &Self::Name) -> Option<libc::mode_t>;
+    /// Open without following a final symlink.
+    fn open(&self, name: &Self::Name, directory: bool) -> Result<Self::Entry, Self::Error>;
+    /// The opened object's length if it is a regular file.
+    fn regular_len(entry: &Self::Entry) -> Result<Option<u64>, Self::Error>;
+    fn read_exact(entry: &mut Self::Entry, body: &mut [u8]) -> Result<(), Self::Error>;
+}
+
+/// Failures of the snapshot itself rather than of the filesystem.
+#[derive(Debug)]
+enum SnapshotError {
+    Limit,
+    Allocation(TryReserveError),
+}
+
+impl From<SnapshotError> for io::Error {
+    fn from(error: SnapshotError) -> Self {
+        match error {
+            SnapshotError::Limit => {
+                io::Error::new(io::ErrorKind::InvalidData, "site exceeds snapshot limit")
+            }
+            SnapshotError::Allocation(error) => io::Error::other(error),
+        }
+    }
+}
+
+/// A path segment the router can serve: nonempty, not hidden, and made of
+/// unreserved URI characters.
+fn admissible(segment: &[u8]) -> bool {
+    !segment.is_empty()
+        && segment[0] != b'.'
+        && segment
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'_' | b'~' | b'-'))
+}
+
+/// The four table words for a key at `start` followed by a body of `size`
+/// bytes, if both end within the snapshot limit.
+fn entry_words(start: usize, key_len: usize, size: u64) -> Option<[u32; 4]> {
+    let body = start.checked_add(key_len)?;
+    if body as u64 > BLOB_LIMIT || size > BLOB_LIMIT - body as u64 {
+        return None;
+    }
+    Some([start as u32, key_len as u32, body as u32, size as u32])
 }
 
 impl Site {
@@ -19,11 +88,21 @@ impl Site {
             .read(true)
             .custom_flags(libc::O_DIRECTORY)
             .open(root)?;
+        Self::load_tree::<Directory>(root)
+    }
+
+    fn load_tree<T: Tree>(root: T::Entry) -> Result<Self, T::Error> {
         let mut site = Self {
             entries: Vec::new(),
             blob: Vec::new(),
         };
-        site.walk(root, &mut Vec::new(), 0)?;
+        // A key, including a directory's trailing '/', never exceeds KEY_LIMIT
+        // bytes, so the walk never reallocates this buffer.
+        let mut key = Vec::new();
+        key.try_reserve_exact(KEY_LIMIT).map_err(SnapshotError::Allocation)?;
+        walk::<T>(root, &mut key, 0, &mut |file, key, size| {
+            site.add::<T>(file, key, size)
+        })?;
         Ok(site)
     }
 
@@ -31,85 +110,89 @@ impl Site {
         (&self.entries, &self.blob)
     }
 
-    fn walk(&mut self, fd: File, key: &mut Vec<u8>, depth: usize) -> io::Result<()> {
-        if depth > 16 {
-            return Ok(());
-        }
-        let mut dir = Directory::new(fd)?;
-        while let Some(name) = dir.next()? {
-            let segment = name.as_bytes();
-            let prefix_len = key.len();
-            if segment.is_empty()
-                || segment[0] == b'.'
-                || !segment
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(b))
-                || prefix_len + segment.len() >= 1024
-            {
-                continue;
-            }
-            let kind = dir.kind(&name);
-            let directory = match kind {
-                Some(libc::S_IFDIR) => true,
-                Some(libc::S_IFREG) => false,
-                _ => continue,
-            };
-            let Ok(file) = dir.open(&name, directory) else {
-                continue;
-            };
-            key.extend_from_slice(segment);
-            if directory {
-                key.push(b'/');
-                self.walk(file, key, depth + 1)?;
-            } else {
-                // Check the opened descriptor as the entry could change after fstatat.
-                let metadata = file.metadata()?;
-                if metadata.is_file() {
-                    self.add(file, key, metadata.len())?;
-                }
-            }
-            key.truncate(prefix_len);
-        }
-        Ok(())
-    }
-
-    fn add(&mut self, mut file: File, key: &[u8], size: u64) -> io::Result<()> {
+    /// Append `key` and the file's `size` bytes to the blob and record them.
+    fn add<T: Tree>(&mut self, file: &mut T::Entry, key: &[u8], size: u64) -> Result<(), T::Error> {
         let start = self.blob.len();
+        let words = entry_words(start, key.len(), size).ok_or(SnapshotError::Limit)?;
         let body = start + key.len();
-        if body as u64 + size > 0x7fff_ffff || self.entries.len() > u32::MAX as usize - 4 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "site exceeds snapshot limit",
-            ));
-        }
         let size = size as usize;
         self.blob
             .try_reserve(key.len() + size)
-            .map_err(io::Error::other)?;
-        self.entries.try_reserve(4).map_err(io::Error::other)?;
+            .map_err(SnapshotError::Allocation)?;
+        self.entries
+            .try_reserve(4)
+            .map_err(SnapshotError::Allocation)?;
         self.blob.extend_from_slice(key);
         self.blob.resize(body + size, 0);
-        file.read_exact(&mut self.blob[body..])?;
-        self.entries
-            .extend([start as u32, key.len() as u32, body as u32, size as u32]);
+        T::read_exact(file, &mut self.blob[body..])?;
+        self.entries.extend(words);
         Ok(())
     }
+}
+
+/// Visit every admissible regular file below `entry` in readdir order, passing
+/// its opened descriptor, its key, and the length the descriptor reports.
+fn walk<T: Tree>(
+    entry: T::Entry,
+    key: &mut Vec<u8>,
+    depth: usize,
+    file_found: &mut impl FnMut(&mut T::Entry, &[u8], u64) -> Result<(), T::Error>,
+) -> Result<(), T::Error> {
+    if depth > MAX_DEPTH {
+        return Ok(());
+    }
+    let mut dir = T::enter(entry)?;
+    while let Some(name) = dir.next()? {
+        let segment = T::name_bytes(&name);
+        let prefix_len = key.len();
+        if !admissible(segment) || prefix_len + segment.len() >= KEY_LIMIT {
+            continue;
+        }
+        let directory = match dir.kind(&name) {
+            Some(libc::S_IFDIR) => true,
+            Some(libc::S_IFREG) => false,
+            _ => continue,
+        };
+        let Ok(mut file) = dir.open(&name, directory) else {
+            continue;
+        };
+        key.extend_from_slice(segment);
+        if directory {
+            key.push(b'/');
+            walk::<T>(file, key, depth + 1, file_found)?;
+        } else if let Some(size) = T::regular_len(&file)? {
+            // Check the opened descriptor as the entry could change after fstatat.
+            file_found(&mut file, key, size)?;
+        }
+        key.truncate(prefix_len);
+    }
+    Ok(())
 }
 
 struct Directory(NonNull<libc::DIR>);
 
 impl Directory {
-    fn new(file: File) -> io::Result<Self> {
+    fn fd(&self) -> RawFd {
+        // The DIR remains live for this borrow.
+        unsafe { libc::dirfd(self.0.as_ptr()) }
+    }
+}
+
+impl Tree for Directory {
+    type Name = CString;
+    type Entry = File;
+    type Error = io::Error;
+
+    fn name_bytes(name: &CString) -> &[u8] {
+        name.as_bytes()
+    }
+
+    fn enter(file: File) -> io::Result<Self> {
         // fdopendir takes ownership of the descriptor on success only.
         let dir = NonNull::new(unsafe { libc::fdopendir(file.as_raw_fd()) })
             .ok_or_else(io::Error::last_os_error)?;
         let _ = file.into_raw_fd();
         Ok(Self(dir))
-    }
-
-    fn fd(&self) -> RawFd {
-        // The DIR remains live for this borrow.
-        unsafe { libc::dirfd(self.0.as_ptr()) }
     }
 
     fn next(&mut self) -> io::Result<Option<CString>> {
@@ -129,7 +212,7 @@ impl Directory {
         }
     }
 
-    fn kind(&self, name: &CStr) -> Option<libc::mode_t> {
+    fn kind(&self, name: &CString) -> Option<libc::mode_t> {
         let mut stat = MaybeUninit::<libc::stat>::uninit();
         // fstatat initializes stat on success and reads the terminated name.
         unsafe {
@@ -146,7 +229,7 @@ impl Directory {
         }
     }
 
-    fn open(&self, name: &CStr, directory: bool) -> io::Result<File> {
+    fn open(&self, name: &CString, directory: bool) -> io::Result<File> {
         let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
         if directory {
             flags |= libc::O_DIRECTORY;
@@ -157,6 +240,15 @@ impl Directory {
             return Err(io::Error::last_os_error());
         }
         Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn regular_len(file: &File) -> io::Result<Option<u64>> {
+        let metadata = file.metadata()?;
+        Ok(metadata.is_file().then(|| metadata.len()))
+    }
+
+    fn read_exact(file: &mut File, body: &mut [u8]) -> io::Result<()> {
+        file.read_exact(body)
     }
 }
 

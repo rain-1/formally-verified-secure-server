@@ -5,6 +5,7 @@
 #   make verify-shell-tls   verify Rust TLS ingress, queued writes, and startup credentials with Kani
 #   make verify-shell-dispatch   check the bounded TLS wake and writable resumption harness
 #   make verify-shell-table   check token routing in a bounded Rust connection table
+#   make verify-shell-startup   verify the sandbox policy and the site snapshot table with Kani
 #   make verify-aes-backend   verify the vendored AES-GCM dispatch with CBMC
 #   make verify-aes-backend-deployment   check the linked AES-GCM initialization boundary
 #   make c        extract verified code to C (_build/c)
@@ -92,7 +93,7 @@ CORE_INCLUDE_DIRS := _build/c csrc/hacl csrc/krml csrc/everparse
 RUST_LINK := $(RUST_LIBS) $(addprefix -C link-arg=,$(LDFLAGS))
 export PATH := $(E)/bin:$(PATH)
 
-.PHONY: verify verify-pqc verify-pqc-abi verify-shell-tls verify-shell-dispatch verify-shell-table verify-aes-backend verify-aes-backend-deployment c native server server-static test-pqc test-matrix fuzz timing ct-trace clean
+.PHONY: verify verify-pqc verify-pqc-abi verify-shell-tls verify-shell-dispatch verify-shell-table verify-shell-startup verify-aes-backend verify-aes-backend-deployment c native server server-static test-pqc test-matrix fuzz timing ct-trace clean
 verify:
 	@mkdir -p $(CACHE)
 	@for source in $(VALE_SOURCES) $(FST_AES_MODEL) $(FST_SOURCES) $(FST_PQC_SOURCES) $(FST_PROOFS) $(FST_PQC_PROOFS); do \
@@ -114,7 +115,7 @@ verify-pqc-abi:
 	$(CARGO_KANI) -Z stubbing --manifest-path shell/Cargo.toml --target-dir _build/kani/pqc-abi \
 	  --bin secure-web-server --harness pqc::verification
 
-verify-shell-tls: verify-pqc-abi
+verify-shell-tls: verify-pqc-abi verify-shell-startup
 	mkdir -p _build/kani/input _build/kani/output _build/kani/staging _build/kani/retirement _build/kani/events _build/kani/socket-read _build/kani/credential _build/kani/credential-abi _build/kani/drive-actions _build/kani/action-seal
 	$(KANI) --target-dir _build/kani/input shell/verify/tls_input.rs
 	$(KANI) --target-dir _build/kani/output shell/verify/tls_output.rs
@@ -154,6 +155,16 @@ verify-shell-dispatch:
 
 verify-shell-table:
 	$(KANI) --target-dir _build/kani/poll-table shell/verify/connection_table.rs
+
+verify-shell-startup:
+	$(CARGO_KANI) --manifest-path shell/Cargo.toml --target-dir _build/kani/sandbox \
+	  --bin secure-web-server --harness sandbox::policy_proof
+	$(CARGO_KANI) --manifest-path shell/Cargo.toml --target-dir _build/kani/site \
+	  --bin secure-web-server --exact \
+	  --harness site::loader_proof::append_extends_the_tiled_snapshot \
+	  --harness site::loader_proof::entry_words_are_exact_and_bounded \
+	  --harness site::loader_proof::admissible_segments_are_routable \
+	  --harness site::loader_proof::one_byte_admissibility_is_exact
 
 verify-aes-backend:
 	mkdir -p _build/aes-backend

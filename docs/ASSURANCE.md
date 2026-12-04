@@ -41,7 +41,7 @@ The executable uses PIE, `RELRO` with eager binding, and a non-executable stack.
 - **ASLR** (kernel) + PIE: makes exploiting any residual memory bug need an info leak.
 - **no_new_privs, non-dumpable, no core files** (keys in memory).
 - **Landlock** denies covered filesystem operations and, on network-capable kernels, new TCP binds and connects after startup.
-- **seccomp allowlist** kills the process on unlisted syscalls, including `execve`, `open`, `socket`, and `ptrace`.
+- **seccomp allowlist** kills the process on unlisted syscalls, including `execve`, `open`, `socket`, and `ptrace`. Kani proves the installed program's verdict for every syscall number and architecture, and that the Landlock ruleset handles every right its ABI defines. [Sandbox proof](PROOFS.md#sandbox-policy)
 - **Site in memory** removes request-time filesystem access. Numeric `--uid` and `--gid` can drop privileges at startup.
 
 The C build also enables `-fcf-protection=full`, `-fstack-clash-protection`, and `-ftrivial-auto-var-init=zero`. `make server-static` links a static PIE without a dynamic loader. The example unit in `deploy/secure-web-server.service` adds systemd confinement
