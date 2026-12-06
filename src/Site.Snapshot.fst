@@ -6,6 +6,7 @@ module H = Http.Spec
 module Core = Http.Core
 module HTTP = Http.Server
 module Walk = Site.Traversal
+module Pack = Site.Pack
 module B = LowStar.Buffer
 module HS = FStar.HyperStack
 module U32 = FStar.UInt32
@@ -14,7 +15,7 @@ open FStar.Mul
 
 #set-options "--fuel 1 --ifuel 1 --z3rlimit 100"
 
-private let blob_limit : nat = 2147483647
+private let blob_limit : nat = Pack.blob_limit
 private let word_limit : nat = 4294967295
 
 type file_bytes = {
@@ -65,10 +66,7 @@ let append_fits (s:snapshot) (file:file_bytes) : bool =
   S.length s.blob + S.length file.key + S.length file.body <= blob_limit
 
 private let new_words (s:snapshot) (file:file_bytes{append_fits s file}) : S.seq U32.t =
-  let start = S.length s.blob in
-  let key_size = S.length file.key in
-  S.seq_of_list [U32.uint_to_t start; U32.uint_to_t key_size;
-                 U32.uint_to_t (start + key_size); U32.uint_to_t (S.length file.body)]
+  Pack.row_words (S.length s.blob) (S.length file.key) (S.length file.body)
 
 let append (s:snapshot) (file:file_bytes{append_fits s file}) : snapshot = {
   table = S.append s.table (new_words s file);
@@ -118,6 +116,28 @@ let append_represents (s:snapshot) (files:S.seq file_bytes) (file:file_bytes{app
       append_keeps_slice with_key file.body old.body_start (body_end old)
     end in
   FStar.Classical.forall_intro entry_matches
+
+private let prior_to_publish (table:S.seq U32.t{S.length table >= 4})
+    (blob:H.bytes) (start:nat{start <= S.length blob}) : snapshot =
+  { table = S.slice table 0 (S.length table - 4); blob = S.slice blob 0 start }
+
+private let staged_file (blob name:H.bytes) (start:nat{start + S.length name <= S.length blob}) : file_bytes =
+  { key = name; body = S.slice blob (start + S.length name) (S.length blob) }
+
+(* Apply the native publication result to the snapshot before Rust reserved
+   space for the row and read the file body into the staged blob. *)
+let native_publish_preserves_layout (staged_table:S.seq U32.t{4 <= S.length staged_table /\
+        S.length staged_table <= word_limit}) (staged_blob:H.bytes{S.length staged_blob <= blob_limit})
+    (name:H.bytes) (start:nat{start + S.length name <= S.length staged_blob})
+    (published:snapshot) (files:S.seq file_bytes)
+  : Lemma
+      (requires represents (prior_to_publish staged_table staged_blob start) files /\
+        Pack.published_entry staged_table published.table staged_blob published.blob name start)
+      (ensures represents published (S.append files (S.create 1 (staged_file staged_blob name start)))) =
+  let prior = prior_to_publish staged_table staged_blob start in
+  let file = staged_file staged_blob name start in
+  assert (published == append prior file);
+  append_represents prior files file
 
 (* The fold returns a complete snapshot only if every append fits. *)
 let rec file_bytes_total (files:list file_bytes) : Tot nat (decreases files) =
@@ -203,6 +223,28 @@ let install (tree:Walk.directory) (reads:list file_read)
 
 private noextract let snapshot_at (h:HS.mem) (table:B.buffer U32.t) (blob:Core.ibuf) : GTot snapshot =
   { table = B.as_seq h table; blob = B.as_seq h blob }
+
+noextract
+val publish_snapshot : name:Core.ibuf -> key_size:U32.t{B.length name == U32.v key_size} ->
+  blob:Core.ibuf -> start:U32.t -> blob_size:U32.t{
+    B.length blob == U32.v blob_size /\ U32.v start + U32.v key_size <= U32.v blob_size /\
+    U32.v blob_size <= blob_limit} ->
+  table:B.buffer U32.t -> words:U32.t{B.length table == U32.v words /\ U32.v words >= 4} ->
+  files:S.seq file_bytes -> Stack unit
+    (requires fun h -> B.live h table /\
+      (key_size <> 0ul ==> B.live h name) /\ (blob_size <> 0ul ==> B.live h blob) /\
+      B.disjoint name blob /\ B.disjoint name table /\ B.disjoint table blob /\
+      represents (prior_to_publish (B.as_seq h table) (B.as_seq h blob) (U32.v start)) files)
+    (ensures fun before _ after ->
+      B.modifies (B.loc_union (B.loc_buffer table) (B.loc_buffer blob)) before after /\
+      represents (snapshot_at after table blob)
+        (S.append files (S.create 1 (staged_file (B.as_seq before blob) (B.as_seq before name) (U32.v start)))))
+let publish_snapshot name key_size blob start blob_size table words files =
+  let before = get () in
+  Pack.publish name key_size blob start blob_size table words;
+  let after = get () in
+  native_publish_preserves_layout (B.as_seq before table) (B.as_seq before blob) (B.as_seq before name)
+    (U32.v start) (snapshot_at after table blob) files
 
 (* Apply the deployed lookup function to any table represented by the model.
    The returned row supplies the exact installed key and body for that row. *)

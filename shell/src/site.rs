@@ -16,6 +16,15 @@ mod loader_proof;
 extern "C" {
     fn Site_Key_prepare(name: *const u8, len: u32, key: *mut u8, capacity: u32, prefix: u32)
         -> u32;
+    fn Site_Pack_publish(
+        name: *const u8,
+        key_size: u32,
+        blob: *mut u8,
+        start: u32,
+        blob_size: u32,
+        table: *mut u32,
+        words: u32,
+    );
 }
 
 /// Directories deeper than this below the root are not entered.
@@ -151,21 +160,51 @@ impl Site {
         let next_table_len = table_len_after_append(table_len).ok_or(SnapshotError::Limit)?;
         let start = self.blob.len();
         let words = entry_words(start, key.len(), size).ok_or(SnapshotError::Limit)?;
-        let body = start + key.len();
-        let size = size as usize;
+        let body = words[2] as usize;
+        let size = words[3] as usize;
         self.blob
             .try_reserve(key.len() + size)
             .map_err(SnapshotError::Allocation)?;
         self.entries
             .try_reserve(next_table_len - table_len)
             .map_err(SnapshotError::Allocation)?;
-        self.blob.extend_from_slice(key);
         self.blob.resize(body + size, 0);
         if let Err(error) = T::read_exact(file, &mut self.blob[body..]) {
             self.blob.truncate(start);
             return Err(error);
         }
-        self.entries.extend(words);
+        self.entries.resize(next_table_len, 0);
+        #[cfg(kani)]
+        {
+            self.blob[start..body].copy_from_slice(key);
+            self.entries[table_len..].copy_from_slice(&words);
+        }
+        #[cfg(not(kani))]
+        {
+            let name = if key.is_empty() {
+                std::ptr::null()
+            } else {
+                key.as_ptr()
+            };
+            let blob = if self.blob.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                self.blob.as_mut_ptr()
+            };
+            // The buffers are disjoint. The checked lengths bound the new key
+            // and exactly four new table words. The read already filled the body.
+            unsafe {
+                Site_Pack_publish(
+                    name,
+                    words[1],
+                    blob,
+                    words[0],
+                    self.blob.len() as u32,
+                    self.entries.as_mut_ptr(),
+                    next_table_len as u32,
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -314,6 +353,7 @@ impl Drop for Directory {
 #[cfg(all(test, not(kani)))]
 mod tests {
     use super::*;
+    use std::io::{Seek, SeekFrom};
 
     #[test]
     fn native_key_preparation_matches_site_rules() {
@@ -351,5 +391,44 @@ mod tests {
         );
         assert_eq!(key[..KEY_LIMIT - 1], name[..KEY_LIMIT - 1]);
         assert_eq!(key[KEY_LIMIT - 1], b'/');
+    }
+
+    #[test]
+    fn native_publication_preserves_previous_rows_and_read_bytes() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let contents = std::fs::read(&path).unwrap();
+        let mut file = File::open(path).unwrap();
+        let mut site = Site {
+            entries: Vec::new(),
+            blob: Vec::new(),
+        };
+
+        site.add::<Directory>(&mut file, b"", 0).unwrap();
+        site.add::<Directory>(&mut file, b"first", contents.len() as u64)
+            .unwrap();
+        site.add::<Directory>(&mut file, b"empty", 0).unwrap();
+
+        let empty = 5 + contents.len();
+        let table = [
+            0,
+            0,
+            0,
+            0,
+            0,
+            5,
+            5,
+            contents.len() as u32,
+            empty as u32,
+            5,
+            (empty + 5) as u32,
+            0,
+        ];
+        let blob = [b"first".as_slice(), &contents, b"empty".as_slice()].concat();
+        assert_eq!(site.as_parts(), (&table[..], &blob[..]));
+
+        file.seek(SeekFrom::End(-1)).unwrap();
+        let result = site.add::<Directory>(&mut file, b"incomplete", 2);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(site.as_parts(), (&table[..], &blob[..]));
     }
 }
