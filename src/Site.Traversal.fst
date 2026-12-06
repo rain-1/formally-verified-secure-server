@@ -5,6 +5,7 @@ module Site.Traversal
 module L = FStar.List.Tot
 module S = FStar.Seq
 module H = Http.Spec
+module Key = Site.Key
 open FStar.List.Tot
 
 #set-options "--fuel 2 --ifuel 1 --z3rlimit 100"
@@ -46,8 +47,41 @@ let admitted (name:bytes) : bool =
 private let key_fits (prefix:H.bytes) (name:bytes) : bool =
   S.length prefix + L.length name < key_capacity
 
+private let rec all_chars_from_indices (name:bytes)
+  : Lemma (requires forall (i:nat{i < L.length name}). H.is_seg_char (L.index name i))
+          (ensures L.for_all H.is_seg_char name)
+          (decreases name) =
+  match name with
+  | [] -> ()
+  | first :: rest ->
+    assert (H.is_seg_char (L.index name 0));
+    let rest_char (i:nat{i < L.length rest}) : Lemma (H.is_seg_char (L.index rest i)) =
+      assert (L.index rest i == L.index name (i + 1)) in
+    FStar.Classical.forall_intro rest_char;
+    all_chars_from_indices rest
+
+private let admitted_matches_native (name:bytes)
+  : Lemma (admitted name <==> Key.segment_ok (S.seq_of_list name)) =
+  match name with
+  | [] -> ()
+  | _ :: _ ->
+    let seq_name = S.seq_of_list name in
+    let agree (i:nat{i < L.length name}) : Lemma (S.index seq_name i == L.index name i) =
+      S.lemma_seq_of_list_index name i in
+    FStar.Classical.forall_intro agree;
+    (if admitted name then H.forall_index H.is_seg_char name);
+    let backwards () : Lemma (requires Key.segment_ok seq_name) (ensures admitted name) =
+      all_chars_from_indices name in
+    FStar.Classical.move_requires backwards ()
+
 private let extend (prefix:H.bytes) (name:bytes) : H.bytes = S.append prefix (S.seq_of_list name)
 private let descend (prefix:H.bytes) (name:bytes) : H.bytes = S.append (extend prefix name) (S.create 1 H.slash)
+
+let native_key_guard_matches_model (prefix:H.bytes) (name:bytes) (result:nat)
+  : Lemma (requires Key.segment_end_result (S.seq_of_list name) (S.length prefix) key_capacity result)
+          (ensures (result <> 0 <==> admitted name && key_fits prefix name) /\
+                   (result <> 0 ==> result == S.length (extend prefix name))) =
+  admitted_matches_native name
 
 private let empty : outcome = { files = []; failure = None }
 private let fail (error:fault) : outcome = { files = []; failure = Some error }

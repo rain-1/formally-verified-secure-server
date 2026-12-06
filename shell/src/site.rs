@@ -12,6 +12,11 @@ use std::ptr::NonNull;
 #[path = "../verify/site_loader.rs"]
 mod loader_proof;
 
+#[cfg(not(kani))]
+extern "C" {
+    fn Site_Key_segment_end(name: *const u8, len: u32, prefix: u32, capacity: u32) -> u32;
+}
+
 /// Directories deeper than this below the root are not entered.
 const MAX_DEPTH: usize = 16;
 /// Every key is shorter than this many bytes.
@@ -64,6 +69,7 @@ impl From<SnapshotError> for io::Error {
 
 /// A path segment the router can serve: nonempty, not hidden, and made of
 /// unreserved URI characters.
+#[cfg(any(kani, test))]
 fn admissible(segment: &[u8]) -> bool {
     !segment.is_empty()
         && segment[0] != b'.'
@@ -73,10 +79,35 @@ fn admissible(segment: &[u8]) -> bool {
 }
 
 /// Reserve one byte after the segment for a directory separator.
+#[cfg(any(kani, test))]
 fn segment_end(prefix_len: usize, segment_len: usize, capacity: usize) -> Option<usize> {
     prefix_len
         .checked_add(segment_len)
         .filter(|&end| end < capacity)
+}
+
+#[cfg(not(kani))]
+fn admitted_segment_end(segment: &[u8], prefix_len: usize, capacity: usize) -> Option<usize> {
+    let len = u32::try_from(segment.len()).ok()?;
+    if len == 0 {
+        return None;
+    }
+    let prefix = u32::try_from(prefix_len).ok()?;
+    let capacity = u32::try_from(capacity).ok()?;
+
+    // The slice is live for the call and has exactly `len` readable bytes.
+    // The Low* contract leaves the input buffer and the rest of memory unchanged.
+    let end = unsafe { Site_Key_segment_end(segment.as_ptr(), len, prefix, capacity) };
+    (end != 0).then_some(end as usize)
+}
+
+// Model the native result for the key buffers used by the walk.
+#[cfg(kani)]
+fn admitted_segment_end(segment: &[u8], prefix_len: usize, capacity: usize) -> Option<usize> {
+    if !admissible(segment) {
+        return None;
+    }
+    segment_end(prefix_len, segment.len(), capacity)
 }
 
 /// The four table words for a key at `start` followed by a body of `size`
@@ -149,10 +180,7 @@ fn walk<T: Tree>(
     let mut dir = T::enter(entry)?;
     while let Some(name) = dir.next()? {
         let segment = T::name_bytes(&name);
-        if !admissible(segment) {
-            continue;
-        }
-        let Some(end) = segment_end(prefix_len, segment.len(), key.len()) else {
+        let Some(end) = admitted_segment_end(segment, prefix_len, key.len()) else {
             continue;
         };
         let directory = match dir.kind(&name) {
@@ -262,5 +290,38 @@ impl Drop for Directory {
     fn drop(&mut self) {
         // closedir releases the stream and the descriptor it owns.
         unsafe { libc::closedir(self.0.as_ptr()) };
+    }
+}
+
+#[cfg(all(test, not(kani)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_segment_guard_matches_site_rules() {
+        for byte in 0..=u8::MAX {
+            for name in [&[byte][..], &[b'a', byte][..]] {
+                for prefix in [0, KEY_LIMIT - 3, KEY_LIMIT - 2, KEY_LIMIT - 1] {
+                    let expected = if admissible(name) {
+                        segment_end(prefix, name.len(), KEY_LIMIT)
+                    } else {
+                        None
+                    };
+                    assert_eq!(admitted_segment_end(name, prefix, KEY_LIMIT), expected);
+                }
+            }
+        }
+        assert_eq!(admitted_segment_end(b"", 0, KEY_LIMIT), None);
+        assert_eq!(admitted_segment_end(b"a", KEY_LIMIT, KEY_LIMIT), None);
+        assert_eq!(
+            admitted_segment_end(b"a", u32::MAX as usize, KEY_LIMIT),
+            None
+        );
+        let name = [b'a'; KEY_LIMIT];
+        assert_eq!(
+            admitted_segment_end(&name[..KEY_LIMIT - 1], 0, KEY_LIMIT),
+            Some(KEY_LIMIT - 1)
+        );
+        assert_eq!(admitted_segment_end(&name, 0, KEY_LIMIT), None);
     }
 }
