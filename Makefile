@@ -5,7 +5,7 @@
 #   make verify-shell-tls   verify Rust TLS ingress, queued writes, and startup credentials with Kani
 #   make verify-shell-dispatch   check the bounded TLS wake and writable resumption harness
 #   make verify-shell-table   check token routing in a bounded Rust connection table
-#   make verify-shell-startup   verify the sandbox policy and the site snapshot table with Kani
+#   make verify-shell-startup   verify the sandbox policy and the site loader with Kani
 #   make verify-aes-backend   verify the vendored AES-GCM dispatch with CBMC
 #   make verify-aes-backend-deployment   check the linked AES-GCM initialization boundary
 #   make c        extract verified code to C (_build/c)
@@ -164,7 +164,10 @@ verify-shell-startup:
 	  --harness site::loader_proof::append_extends_the_tiled_snapshot \
 	  --harness site::loader_proof::entry_words_are_exact_and_bounded \
 	  --harness site::loader_proof::admissible_segments_are_routable \
-	  --harness site::loader_proof::one_byte_admissibility_is_exact
+	  --harness site::loader_proof::one_byte_admissibility_is_exact \
+	  --harness site::loader_proof::walk_reports_the_snapshot_files \
+	  --harness site::loader_proof::segment_end_respects_key_capacity \
+	  --harness site::loader_proof::walk_respects_depth_limit
 
 verify-aes-backend:
 	mkdir -p _build/aes-backend

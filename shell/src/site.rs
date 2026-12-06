@@ -1,6 +1,6 @@
+use std::collections::TryReserveError;
 use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
-use std::collections::TryReserveError;
 use std::io::{self, Read};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
@@ -67,9 +67,16 @@ impl From<SnapshotError> for io::Error {
 fn admissible(segment: &[u8]) -> bool {
     !segment.is_empty()
         && segment[0] != b'.'
-        && segment
-            .iter()
-            .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'_' | b'~' | b'-'))
+        && segment.iter().all(
+            |b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'_' | b'~' | b'-'),
+        )
+}
+
+/// Reserve one byte after the segment for a directory separator.
+fn segment_end(prefix_len: usize, segment_len: usize, capacity: usize) -> Option<usize> {
+    prefix_len
+        .checked_add(segment_len)
+        .filter(|&end| end < capacity)
 }
 
 /// The four table words for a key at `start` followed by a body of `size`
@@ -96,11 +103,8 @@ impl Site {
             entries: Vec::new(),
             blob: Vec::new(),
         };
-        // A key, including a directory's trailing '/', never exceeds KEY_LIMIT
-        // bytes, so the walk never reallocates this buffer.
-        let mut key = Vec::new();
-        key.try_reserve_exact(KEY_LIMIT).map_err(SnapshotError::Allocation)?;
-        walk::<T>(root, &mut key, 0, &mut |file, key, size| {
+        let mut key = [0; KEY_LIMIT];
+        walk::<T>(root, &mut key, 0, 0, &mut |file, key, size| {
             site.add::<T>(file, key, size)
         })?;
         Ok(site)
@@ -134,7 +138,8 @@ impl Site {
 /// its opened descriptor, its key, and the length the descriptor reports.
 fn walk<T: Tree>(
     entry: T::Entry,
-    key: &mut Vec<u8>,
+    key: &mut [u8],
+    prefix_len: usize,
     depth: usize,
     file_found: &mut impl FnMut(&mut T::Entry, &[u8], u64) -> Result<(), T::Error>,
 ) -> Result<(), T::Error> {
@@ -144,10 +149,12 @@ fn walk<T: Tree>(
     let mut dir = T::enter(entry)?;
     while let Some(name) = dir.next()? {
         let segment = T::name_bytes(&name);
-        let prefix_len = key.len();
-        if !admissible(segment) || prefix_len + segment.len() >= KEY_LIMIT {
+        if !admissible(segment) {
             continue;
         }
+        let Some(end) = segment_end(prefix_len, segment.len(), key.len()) else {
+            continue;
+        };
         let directory = match dir.kind(&name) {
             Some(libc::S_IFDIR) => true,
             Some(libc::S_IFREG) => false,
@@ -156,15 +163,14 @@ fn walk<T: Tree>(
         let Ok(mut file) = dir.open(&name, directory) else {
             continue;
         };
-        key.extend_from_slice(segment);
+        key[prefix_len..end].copy_from_slice(segment);
         if directory {
-            key.push(b'/');
-            walk::<T>(file, key, depth + 1, file_found)?;
+            key[end] = b'/';
+            walk::<T>(file, key, end + 1, depth + 1, file_found)?;
         } else if let Some(size) = T::regular_len(&file)? {
             // Check the opened descriptor as the entry could change after fstatat.
-            file_found(&mut file, key, size)?;
+            file_found(&mut file, &key[..end], size)?;
         }
-        key.truncate(prefix_len);
     }
     Ok(())
 }

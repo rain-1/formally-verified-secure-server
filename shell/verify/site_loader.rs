@@ -1,11 +1,5 @@
 // Kani proofs of the site snapshot loader.
 //
-// Proved: `entry_words` over its full input range, one append to a tiled
-// snapshot, and the one-byte admissibility rule. Open: the walk proof.
-// `walk_structure` and `check_walk` state it against the tree model below,
-// but CBMC does not yet finish even on a concrete four-node tree, so no
-// harness calls them and `make verify-shell-startup` does not claim it.
-//
 // The tree model: a root with up to two entries, the first of which can be a
 // directory with one entry. Every entry has a symbolic one-byte name, the file
 // type that fstatat reports, an open result, the type of the opened
@@ -13,11 +7,8 @@
 // symbolic too. The properties are stated against the tree and do not reuse
 // the loader's traversal.
 //
-// The model carries the tree by value and reports failures with a plain enum.
 // The loader is generic over the error type, so the production `io::Error`
-// conversions are not part of the checked program.
-
-#![allow(dead_code)] // The open walk proof keeps its model and checks.
+// conversions are outside the tree model.
 
 use super::*;
 
@@ -59,7 +50,10 @@ fn any_node(max_children: usize) -> Node {
     kani::assume(body_len <= 1);
     let kind: libc::mode_t = kani::any();
     kani::assume(
-        (kind == libc::S_IFDIR) | (kind == libc::S_IFREG) | (kind == libc::S_IFLNK) | (kind == libc::S_IFIFO),
+        (kind == libc::S_IFDIR)
+            | (kind == libc::S_IFREG)
+            | (kind == libc::S_IFLNK)
+            | (kind == libc::S_IFIFO),
     );
     let child_count: usize = kani::any();
     kani::assume((child_count <= max_children) & ((kind == libc::S_IFDIR) | (child_count == 0)));
@@ -101,8 +95,8 @@ impl From<SnapshotError> for ModelError {
     }
 }
 
-struct ModelDir {
-    tree: Nodes,
+struct ModelDir<'a> {
+    tree: &'a Nodes,
     node: usize,
     position: usize,
 }
@@ -112,21 +106,21 @@ struct ModelName {
     name: [u8; 1],
 }
 
-struct ModelEntry {
-    tree: Nodes,
+struct ModelEntry<'a> {
+    tree: &'a Nodes,
     node: usize,
 }
 
-impl Tree for ModelDir {
+impl<'a> Tree for ModelDir<'a> {
     type Name = ModelName;
-    type Entry = ModelEntry;
+    type Entry = ModelEntry<'a>;
     type Error = ModelError;
 
     fn name_bytes(name: &ModelName) -> &[u8] {
         &name.name
     }
 
-    fn enter(entry: ModelEntry) -> Result<Self, ModelError> {
+    fn enter(entry: ModelEntry<'a>) -> Result<Self, ModelError> {
         Ok(Self {
             tree: entry.tree,
             node: entry.node,
@@ -154,7 +148,7 @@ impl Tree for ModelDir {
         Some(self.tree[name.node].kind)
     }
 
-    fn open(&self, name: &ModelName, directory: bool) -> Result<ModelEntry, ModelError> {
+    fn open(&self, name: &ModelName, directory: bool) -> Result<ModelEntry<'a>, ModelError> {
         let node = &self.tree[name.node];
         // O_DIRECTORY fails unless the object is still a directory.
         if !node.opens || (directory && node.opened_regular) {
@@ -196,10 +190,6 @@ fn admits(name: u8) -> bool {
         | (name == b'-')
 }
 
-fn one_byte_admissible(segment: &[u8]) -> bool {
-    (segment.len() == 1) & admits(*segment.first().unwrap_or(&b'.'))
-}
-
 #[kani::proof]
 #[kani::unwind(3)]
 fn one_byte_admissibility_is_exact() {
@@ -239,100 +229,127 @@ fn served(t: &Nodes, n: usize) -> bool {
 
 /// Every directory stream the walk reads to the end succeeds.
 fn streams_succeed(t: &Nodes) -> bool {
-    !t[0].readdir_fails & (!entered(t, 1) | !t[1].readdir_fails)
+    !t[0].readdir_fails
+        & (!entered(t, 1) | !t[1].readdir_fails)
+        & (!entered(t, 2) | !t[2].readdir_fails)
+        & (!(entered(t, 1) & entered(t, 3)) | !t[3].readdir_fails)
 }
 
-/// Whether `key` is the path of node `n`: `a` for a root entry, `a/b` for the
-/// nested entry. Sibling names are distinct, so a key names at most one node.
-fn names(t: &Nodes, n: usize, key: &[u8; 3], key_len: usize) -> bool {
-    let parent = PARENT[n];
-    let nested = (parent != 0) & (key_len == 3) & (key[0] == t[parent].name) & (key[1] == b'/') & (key[2] == t[n].name);
-    let top = (parent == 0) & (n != 0) & (key_len == 1) & (key[0] == t[n].name);
-    nested | top
+fn before_stream_fault(node: &Node, position: usize) -> bool {
+    !node.readdir_fails | (position < node.readdir_fail_at)
 }
 
-/// The walk proof is split by tree structure: the child counts, each listed
-/// entry's file type, and where a directory stream fails. These are assigned
-/// rather than assumed, so loop bounds and branch targets stay concrete during
-/// symbolic execution. Names, open results, races, sizes, and contents remain
-/// symbolic. `Other` is any type besides directory and regular file, chosen
-/// symbolically; the loader skips all of them through one match arm.
-#[derive(Clone, Copy, PartialEq)]
-enum Type {
-    Dir,
-    Reg,
-    Other,
-}
-
-fn assign(node: &mut Node, kind: Type) {
-    node.kind = match kind {
-        Type::Dir => libc::S_IFDIR,
-        Type::Reg => libc::S_IFREG,
-        Type::Other => {
-            let other: libc::mode_t = kani::any();
-            kani::assume((other != libc::S_IFDIR) & (other != libc::S_IFREG));
-            other
-        }
+/// Whether the file is reached before any failed stream in traversal order.
+fn reported(t: &Nodes, n: usize) -> bool {
+    let first_subtree_succeeds =
+        !entered(t, 1) | (!t[1].readdir_fails & (!entered(t, 3) | !t[3].readdir_fails));
+    let reached = match n {
+        1 => before_stream_fault(&t[0], 0),
+        2 => before_stream_fault(&t[0], 1) & first_subtree_succeeds,
+        3 => before_stream_fault(&t[0], 0) & before_stream_fault(&t[1], 0),
+        _ => false,
     };
+    served(t, n) & reached
 }
 
-/// `root` and `nested` are child counts. A fault is `Some(k)`: the stream
-/// fails after returning k names.
-fn walk_structure(root: usize, nested: usize, types: [Type; 3], faults: [Option<usize>; 2]) {
-    let mut t = any_tree();
-    t[0].child_count = root;
-    t[1].child_count = nested;
-    t[2].child_count = 0;
-    t[3].child_count = 0;
-    for n in 1..NODES {
-        assign(&mut t[n], types[n - 1]);
-    }
-    for d in 0..2 {
-        t[d].readdir_fails = faults[d].is_some();
-        t[d].readdir_fail_at = faults[d].unwrap_or(0);
-    }
-    t[2].readdir_fails = false;
-    t[3].readdir_fails = false;
-    check_walk(&t);
-}
-
-fn check_walk(t: &Nodes) {
-    let t = *t;
-    let mut found = [(0usize, [0u8; 3], 0usize, 0u64); NODES];
-    let mut count = 0;
-    let mut key = Vec::with_capacity(KEY_LIMIT);
+/// Each callback receives the opened descriptor, key, and size of the file
+/// reached in the directory listing, including when a stream fails later.
+#[kani::proof]
+#[kani::unwind(3)]
+fn walk_reports_the_snapshot_files() {
+    let t = any_tree();
+    let mut found = [false; NODES];
     let result = walk::<ModelDir>(
-        ModelEntry { tree: t, node: 0 },
-        &mut key,
+        ModelEntry { tree: &t, node: 0 },
+        // The longest key in the model is three bytes. The walk reserves one
+        // extra byte for a trailing directory separator.
+        &mut [0; 4],
+        0,
         0,
         &mut |file: &mut ModelEntry, key: &[u8], size: u64| {
-            assert!((count < NODES) & (key.len() <= 3));
-            let mut copy = [0; 3];
-            copy[..key.len()].copy_from_slice(key);
-            found[count] = (file.node, copy, key.len(), size);
-            count += 1;
+            let n = file.node;
+            assert!(reported(&t, n));
+            if n == 3 {
+                assert_eq!(key.len(), 3);
+                assert_eq!(key[0], t[1].name);
+                assert_eq!(key[1], b'/');
+                assert_eq!(key[2], t[3].name);
+            } else {
+                assert_eq!(key.len(), 1);
+                assert_eq!(key[0], t[n].name);
+            }
+            assert_eq!(size, t[n].body_len as u64);
+            assert!(!found[n]);
+            assert!(n == 2 || !found[2]);
+            found[n] = true;
             Ok(())
         },
     );
-    // The key buffer is never reallocated.
-    assert_eq!(key.capacity(), KEY_LIMIT);
-    assert!(!streams_succeed(&t) | result.is_ok());
-    if result.is_err() {
-        return;
-    }
-    for e in 0..count {
-        let (n, key, key_len, size) = found[e];
-        assert!(key_len < KEY_LIMIT);
-        assert!(n < NODES);
-        assert!(names(&t, n, &key, key_len));
-        assert!(served(&t, n));
-        assert_eq!(size, t[n].body_len as u64);
-        for earlier in 0..e {
-            assert_ne!(found[earlier].0, n);
-        }
-    }
-    let expected = served(&t, 1) as usize + served(&t, 2) as usize + served(&t, 3) as usize;
-    assert_eq!(count, expected);
+    assert_eq!(result.is_ok(), streams_succeed(&t));
+    assert_eq!(found[1], reported(&t, 1));
+    assert_eq!(found[2], reported(&t, 2));
+    assert_eq!(found[3], reported(&t, 3));
+}
+
+/// Every accepted segment fits with room for a separator, even when the word
+/// size would otherwise cause an overflow in the length calculation.
+#[kani::proof]
+fn segment_end_respects_key_capacity() {
+    let prefix_len: usize = kani::any();
+    let segment_len: usize = kani::any();
+    let capacity: usize = kani::any();
+    let total = prefix_len as u128 + segment_len as u128;
+    assert_eq!(
+        segment_end(prefix_len, segment_len, capacity).map(|end| end as u128),
+        (total < capacity as u128).then_some(total)
+    );
+}
+
+/// Starting from any directory depth, a walk that has one admissible regular
+/// file and room for its key visits the file exactly once within the limit.
+#[kani::proof]
+#[kani::unwind(2)]
+fn walk_respects_depth_limit() {
+    let file = Node {
+        name: b'a',
+        kind: libc::S_IFREG,
+        opens: true,
+        opened_regular: true,
+        body: 0,
+        body_len: 0,
+        read_fails: false,
+        readdir_fails: false,
+        readdir_fail_at: 0,
+        child_count: 0,
+    };
+    let dir = Node {
+        kind: libc::S_IFDIR,
+        opened_regular: false,
+        child_count: 1,
+        ..file
+    };
+    let tree = [dir, file, file, file];
+    let depth: usize = kani::any();
+    let mut seen = false;
+    let result = walk::<ModelDir>(
+        ModelEntry {
+            tree: &tree,
+            node: 0,
+        },
+        &mut [0; 2],
+        0,
+        depth,
+        &mut |file, key, _| {
+            assert!(!seen);
+            assert_eq!(file.node, 1);
+            assert_eq!(key.len(), 1);
+            assert_eq!(key[0], b'a');
+            seen = true;
+            Ok(())
+        },
+    );
+    assert!(result.is_ok());
+    assert_eq!(seen, depth <= MAX_DEPTH);
 }
 
 /// One append to a snapshot whose entries tile its blob. On success the old
@@ -368,8 +385,9 @@ fn append_extends_the_tiled_snapshot() {
     kani::assume(key_len >= 1 && key_len <= 3);
     let mut node = any_node(0);
     node.opened_regular = true;
+    let nodes = [node; NODES];
     let mut file = ModelEntry {
-        tree: [node; NODES],
+        tree: &nodes,
         node: 1,
     };
     let result = site.add::<ModelDir>(&mut file, &key[..key_len], node.body_len as u64);
