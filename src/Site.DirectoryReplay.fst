@@ -163,15 +163,25 @@ let rec snapshot_callbacks (input:list observation) : Tot (list Replay.callback)
   | Snapshot event :: rest -> event :: snapshot_callbacks rest
   | _ :: rest -> snapshot_callbacks rest
 
+private let rec snapshot_callbacks_append (prior suffix:list observation)
+  : Lemma (ensures snapshot_callbacks (prior @ suffix) == snapshot_callbacks prior @ snapshot_callbacks suffix)
+    (decreases prior) =
+  match prior with
+  | [] -> ()
+  | _ :: rest -> snapshot_callbacks_append rest suffix
+
 noextract noeq type checked_startup (input:list observation) (site:Snap.snapshot) = {
   root_descriptor: int;
   tree: Walk.directory;
   directory_callbacks: list observation;
-  completed: Snap.snapshot;
+  completed: reported:Snap.snapshot{reported == site};
   syntax: proof:unit{input == Entered root_descriptor :: (directory_callbacks @ [Snapshot (Replay.Finished completed)])};
   directory: directory_trace root_descriptor S.empty 0 directory_callbacks tree;
   checked: load:Replay.checked_load tree (snapshot_callbacks input){
     load.replay.loaded == site /\
+    (match Snap.install tree (L.map Replay.read_of load.replay.publications) with
+     | Some installed -> installed == site
+     | None -> False) /\
     Snap.represents site (S.seq_of_list (L.map Replay.file_of load.replay.publications))};
 }
 
@@ -185,9 +195,13 @@ let check_started_site (input:list observation) (site:Snap.snapshot) : Tot (opti
         | [Snapshot (Replay.Finished completed)] ->
           (match Replay.check_started_site parsed.tree (snapshot_callbacks input) site with
            | None -> None
-           | Some checked -> Some {root_descriptor = fd; tree = parsed.tree;
-                                    directory_callbacks = parsed.consumed; completed; syntax = ();
-                                    directory = parsed.trace; checked})
+           | Some checked ->
+             snapshot_callbacks_append parsed.consumed [Snapshot (Replay.Finished completed)];
+             L.lemma_append_last (snapshot_callbacks parsed.consumed) [Replay.Finished completed];
+             assert (L.last (snapshot_callbacks input) == Replay.Finished completed);
+             Some {root_descriptor = fd; tree = parsed.tree;
+                   directory_callbacks = parsed.consumed; completed; syntax = ();
+                   directory = parsed.trace; checked})
         | _ -> None)
      | None -> None)
   | _ -> None

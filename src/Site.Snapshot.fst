@@ -149,7 +149,7 @@ private let all_fit (s:snapshot) (rest:list file_bytes) : bool =
   S.length s.table + 4 * L.length rest <= word_limit &&
   S.length s.blob + file_bytes_total rest <= blob_limit
 
-private let rec encode_from (s:snapshot) (files:S.seq file_bytes{represents s files}) (rest:list file_bytes)
+let rec encode_from (s:snapshot) (files:S.seq file_bytes{represents s files}) (rest:list file_bytes)
   : Tot (result:option (next:snapshot{represents next (S.append files (S.seq_of_list rest))}){
           Some? result <==> all_fit s rest}) (decreases rest) =
   match rest with
@@ -165,6 +165,10 @@ let encode (files:list file_bytes)
   : Tot (result:option (s:snapshot{represents s (S.seq_of_list files)}){
           Some? result <==> 4 * L.length files <= word_limit /\ file_bytes_total files <= blob_limit}) =
   encode_from empty S.empty files
+
+let encode_no_remaining_files (before:snapshot) (prefix:S.seq file_bytes{represents before prefix})
+  : Lemma (encode_from before prefix [] == Some before) =
+  assert_norm (encode_from before prefix [] == Some before)
 
 type file_read = {
   descriptor: nat;
@@ -190,7 +194,7 @@ let prepend_read (report:Walk.file_report) (read:file_read) (file:file_bytes)
                           (L.index reads (i - 1)) (L.index files (i - 1))) in
   FStar.Classical.forall_intro check
 
-private let rec match_reads (reports:list Walk.file_report) (reads:list file_read)
+let rec match_reads (reports:list Walk.file_report) (reads:list file_read)
   : Tot (option (files:list file_bytes{follows_reads reports reads files})) (decreases reports) =
   match reports, reads with
   | [], [] -> Some []
@@ -205,6 +209,9 @@ private let rec match_reads (reports:list Walk.file_report) (reads:list file_rea
         Some (file :: files)
     end
   | _, _ -> None
+
+let match_no_reads () : Lemma (match_reads [] [] == Some []) =
+  assert_norm (match_reads [] [] == Some [])
 
 (* Publish only after a successful traversal and one exact read for every
    reported descriptor, in callback order. The read results are model inputs. *)

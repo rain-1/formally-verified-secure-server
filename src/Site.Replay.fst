@@ -26,7 +26,7 @@ let file_of (p:publication) : Snap.file_bytes = { Snap.key = p.report.Walk.key; 
 let read_of (p:publication) : Snap.file_read = { Snap.descriptor = p.report.Walk.descriptor; Snap.contents = p.body }
 
 let rec callbacks (publications:list publication) (loaded:Snap.snapshot)
-  : Tot (list callback) (decreases publications) =
+  : Tot (events:list callback{Cons? events /\ L.last events == Finished loaded}) (decreases publications) =
   match publications with
   | [] -> [Finished loaded]
   | p :: rest ->
@@ -34,24 +34,35 @@ let rec callbacks (publications:list publication) (loaded:Snap.snapshot)
     Read file.Walk.descriptor file.Walk.key file.Walk.size p.body ::
     Published file.Walk.descriptor p.row file.Walk.key p.body :: callbacks rest loaded
 
-noextract noeq type checked_suffix (prefix:S.seq Snap.file_bytes) (expected:list Walk.file_report)
+noextract noeq type checked_suffix (before:Snap.snapshot) (prefix:S.seq Snap.file_bytes{Snap.represents before prefix})
+    (expected:list Walk.file_report)
     (input:list callback) = {
   publications: list publication;
   loaded: Snap.snapshot;
   valid: proof:unit{
     Snap.follows_reads expected (L.map read_of publications) (L.map file_of publications) /\
+    (match Snap.match_reads expected (L.map read_of publications) with
+     | Some files -> files == L.map file_of publications
+     | None -> False) /\
     input == callbacks publications loaded /\
-    Snap.represents loaded (S.append prefix (S.seq_of_list (L.map file_of publications)))};
+    Snap.represents loaded (S.append prefix (S.seq_of_list (L.map file_of publications))) /\
+    (match Snap.encode_from before prefix (L.map file_of publications) with
+     | Some encoded -> encoded == loaded
+     | None -> False)};
 }
 
 private let rec check_suffix (before:Snap.snapshot) (prefix:S.seq Snap.file_bytes{Snap.represents before prefix})
     (expected:list Walk.file_report) (input:list callback)
-  : Tot (option (checked_suffix prefix expected input)) (decreases expected) =
+  : Tot (option (checked_suffix before prefix expected input)) (decreases expected) =
   match expected, input with
   | [], [Finished loaded] ->
     if S.eq before.Snap.table loaded.Snap.table && S.eq before.Snap.blob loaded.Snap.blob then begin
       S.lemma_eq_elim before.Snap.table loaded.Snap.table;
       S.lemma_eq_elim before.Snap.blob loaded.Snap.blob;
+      assert (expected == []);
+      Snap.match_no_reads ();
+      Snap.encode_no_remaining_files before prefix;
+      assert (L.map read_of [] == [] /\ L.map file_of [] == []);
       Some { publications = []; loaded; valid = () }
     end else None
   | report :: later, Read fd key size body :: Published published_fd words published_key published_body :: rest ->
@@ -86,7 +97,7 @@ private let rec check_suffix (before:Snap.snapshot) (prefix:S.seq Snap.file_byte
 
 noextract noeq type checked_load (tree:Walk.directory) (input:list callback) = {
   traversal_succeeded: proof:unit{(Walk.scan (Walk.listing [] tree)).Walk.failure == None};
-  replay: checked_suffix S.empty (Walk.scan (Walk.listing [] tree)).Walk.files input;
+  replay: checked_suffix Snap.empty S.empty (Walk.scan (Walk.listing [] tree)).Walk.files input;
 }
 
 let check_load (tree:Walk.directory) (input:list callback) : Tot (option (checked_load tree input)) =
@@ -103,6 +114,9 @@ let check_load (tree:Walk.directory) (input:list callback) : Tot (option (checke
    table and blob, after the complete startup callback stream was checked. *)
 let check_started_site (tree:Walk.directory) (input:list callback) (site:Snap.snapshot)
   : Tot (option (checked:checked_load tree input{checked.replay.loaded == site /\
+      (match Snap.install tree (L.map read_of checked.replay.publications) with
+       | Some installed -> installed == site
+       | None -> False) /\
       Snap.represents site (S.seq_of_list (L.map file_of checked.replay.publications))})) =
   match check_load tree input with
   | None -> None
@@ -111,7 +125,9 @@ let check_started_site (tree:Walk.directory) (input:list callback) (site:Snap.sn
     if S.eq site.Snap.table loaded.Snap.table && S.eq site.Snap.blob loaded.Snap.blob then begin
       S.lemma_eq_elim site.Snap.table loaded.Snap.table;
       S.lemma_eq_elim site.Snap.blob loaded.Snap.blob;
-      S.append_empty_l (S.seq_of_list (L.map file_of checked.replay.publications));
+      let publications = checked.replay.publications in
+      Walk.walk_matches_listing tree;
+      S.append_empty_l (S.seq_of_list (L.map file_of publications));
       Some checked
     end else None
 
