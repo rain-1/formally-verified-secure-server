@@ -1,6 +1,7 @@
 module Tls.ServerReplay
 
 module Batch = Tls.ServerBatch
+module Directory = Site.DirectoryReplay
 module Driver = Tls.DriverProgress
 module Events = Tls.ConnectionLifetime
 module Http = Tls.HttpTrace
@@ -8,6 +9,7 @@ module List = FStar.List.Tot
 module Loop = Tls.ServerLoop
 module Operation = Tls.ActionEpoch
 module Seq = FStar.Seq
+module Snap = Site.Snapshot
 module U128 = FStar.UInt128
 
 #set-options "--fuel 2 --ifuel 1 --split_queries always --z3rlimit 250"
@@ -274,14 +276,43 @@ private noextract let rec check_started (aes:bool) (#site:Http.http_site)
                            (position + 1 + List.length batch.consumed + List.length timer_rows) native))))
   | _ -> None
 
+noextract let starts_with_site (aes:bool) (site:Http.http_site) (input:list server_callback) : prop =
+  match input with
+  | Started observed capability _ :: _ -> observed == site /\ capability == Some aes
+  | _ -> False
+
 (* Only a complete TLS run is accepted. The startup observation supplies
    the same site and cipher capability used by replay through shutdown. *)
 noextract let check_run (aes:bool) (input:list server_callback) (captures:Batch.captured_calls)
-  : GTot (option (completed_run aes captures.captured_site input)) =
+  : GTot (option (run:completed_run aes captures.captured_site input{
+      starts_with_site aes captures.captured_site input})) =
   match input with
   | Started site tls_aes at :: rest ->
       if tls_aes = Some aes && site = captures.captured_site then
         let native = Batch.observers_from_captures aes captures in
-        prepend_callbacks [Started site tls_aes at] (check_started aes (Batch.start_iterations aes site at) rest 1 native)
+        (match prepend_callbacks [Started site tls_aes at]
+            (check_started aes (Batch.start_iterations aes site at) rest 1 native) with
+         | None -> None
+         | Some checked -> Some checked)
       else None
   | _ -> None
+
+private let snapshot_of (site:Http.http_site) : Snap.snapshot = {table = site.entries; blob = site.blob}
+
+noextract noeq type run_from_directory (aes:bool) (site:Http.http_site)
+    (startup:list Directory.observation) (input:list server_callback) = {
+  loaded: Directory.checked_startup startup (snapshot_of site);
+  server: run:completed_run aes site input{starts_with_site aes site input};
+}
+
+(* Bind both certificates to the site of the measured native calls and the
+   first server callback. The directory tree is derived from the load trace. *)
+noextract let check_run_from_directory (aes:bool) (startup:list Directory.observation)
+    (input:list server_callback) (captures:Batch.captured_calls)
+  : GTot (option (run_from_directory aes captures.captured_site startup input)) =
+  match Directory.check_started_site startup (snapshot_of captures.captured_site) with
+  | None -> None
+  | Some loaded ->
+      (match check_run aes input captures with
+       | None -> None
+       | Some server -> Some {loaded; server})

@@ -191,3 +191,64 @@ let check_started_site (input:list observation) (site:Snap.snapshot) : Tot (opti
         | _ -> None)
      | None -> None)
   | _ -> None
+
+private let parses_as (fd:int) (prefix:H.bytes) (depth:nat{depth <= Walk.max_depth})
+    (events tail:list observation) (tree:Walk.directory) : prop =
+  match parse_entries fd prefix depth (events @ tail) with
+  | Some parsed -> parsed.consumed == events /\ parsed.remaining == tail /\ parsed.tree == tree
+  | None -> False
+
+(* Each constructor gives the parser the next observation and the exact
+   remainder for its recursive call. *)
+#push-options "--fuel 7 --ifuel 2 --z3rlimit 200 --split_queries always"
+private let rec parses_directory (#fd:int) (#prefix:H.bytes) (#depth:nat{depth <= Walk.max_depth})
+    (#events:list observation) (#tree:Walk.directory) (trace:directory_trace fd prefix depth events tree)
+    (tail:list observation)
+  : Lemma (ensures (parses_as fd prefix depth events tail tree)) (decreases trace) =
+  match trace with
+  | EOF _ _ _ -> assert_spinoff (parses_as fd prefix depth events tail tree)
+  | RejectedName _ _ _ _ rest ->
+    parses_directory rest tail;
+    assert_spinoff (parses_as fd prefix depth events tail tree)
+  | RejectedKind _ _ _ _ _ rest ->
+    parses_directory rest tail;
+    assert_spinoff (parses_as fd prefix depth events tail tree)
+  | OpenFailed _ _ _ _ _ rest ->
+    parses_directory rest tail;
+    assert_spinoff (parses_as fd prefix depth events tail tree)
+  | DepthLimit _ _ _ _ rest ->
+    parses_directory rest tail;
+    assert_spinoff (parses_as fd prefix depth events tail tree)
+  | Descended _ _ _ name opened #inside #_ child #outside #_ rest ->
+    let opening = [Name name; Kind directory_kind; Opened (Some opened); Entered opened] in
+    L.append_assoc [Name name; Kind directory_kind; Opened (Some opened)] [Entered opened] inside;
+    L.append_assoc opening inside outside;
+    L.append_assoc opening (inside @ outside) tail;
+    L.append_assoc inside outside tail;
+    parses_directory child (outside @ tail);
+    parses_directory rest tail;
+    assert_spinoff (parses_as fd prefix depth events tail tree)
+  | ReplacedFile _ _ _ name opened #rest_events #_ rest ->
+    L.append_assoc ([Name name; Kind regular_kind; Opened (Some opened)] @ [FileLength None]) rest_events tail;
+    parses_directory rest tail;
+    assert_spinoff (parses_as fd prefix depth events tail tree)
+  | ReadFile _ _ _ name opened size read published #rest_events #_ rest ->
+    L.append_assoc
+      ([Name name; Kind regular_kind; Opened (Some opened)] @ [FileLength (Some size); Snapshot read; Snapshot published])
+      rest_events tail;
+    parses_directory rest tail;
+    (match read, published with
+     | Replay.Read _ _ _ _, Replay.Published _ _ _ _ -> assert_spinoff (parses_as fd prefix depth events tail tree)
+     | _, _ -> assert False)
+#pop-options
+
+let accepts_exact_startup (fd:nat) (#tree:Walk.directory) (#events:list observation)
+    (directory:directory_trace fd S.empty 0 events tree) (publications:list Replay.publication) (loaded:Snap.snapshot)
+    (append_trace:Replay.exact_publications Snap.empty (Walk.walk 0 S.empty tree).Walk.files publications loaded)
+  : Lemma
+      (requires (Walk.walk 0 S.empty tree).Walk.failure == None /\
+        snapshot_callbacks (Entered fd :: (events @ [Snapshot (Replay.Finished loaded)])) ==
+          Replay.callbacks publications loaded)
+      (ensures Some? (check_started_site (Entered fd :: (events @ [Snapshot (Replay.Finished loaded)])) loaded)) =
+  parses_directory directory [Snapshot (Replay.Finished loaded)];
+  Replay.accepts_exact_startup tree publications loaded append_trace

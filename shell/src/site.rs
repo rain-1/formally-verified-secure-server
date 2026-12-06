@@ -164,10 +164,6 @@ fn table_len_after_append(table_len: usize) -> Option<usize> {
 }
 
 impl Site {
-    pub fn load(root: &Path) -> io::Result<Self> {
-        Self::load_observed(root, |_| {})
-    }
-
     pub fn load_observed(
         root: &Path,
         mut observe: impl FnMut(SiteObservation<'_>),

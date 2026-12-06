@@ -20,8 +20,8 @@ use std::path::PathBuf;
 use crate::connection::ConnectionSocket;
 use crate::connection_events::{clock_now, AcceptedSocket, Interest, LISTENER, POLL_BATCH_CAP};
 use crate::core::{Credentials, Secret, MAX_CHAIN, MAX_PLAINTEXT};
-use crate::server_loop::{ServerIo, ServerLoop};
-use site::Site;
+use crate::server_loop::{ServerIo, ServerLoop, ServerObservation};
+use site::{Site, SiteObservation};
 
 struct Settings {
     root: PathBuf,
@@ -170,7 +170,16 @@ impl ServerIo for LinuxServer<'_> {
     }
 }
 
-fn run(settings: Settings) -> io::Result<()> {
+#[allow(dead_code)] // A caller recording the run can inspect both observation streams.
+enum RunObservation<'a> {
+    Site(SiteObservation<'a>),
+    Server {
+        position: Option<u128>,
+        event: ServerObservation<'a, libc::epoll_event>,
+    },
+}
+
+fn run(settings: Settings, mut observe: impl FnMut(RunObservation<'_>)) -> io::Result<()> {
     let mut credentials = settings.credentials.map(load_credentials).transpose()?;
     if let Some(credentials) = &mut credentials {
         if settings.hybrid_required {
@@ -184,7 +193,7 @@ fn run(settings: Settings) -> io::Result<()> {
         let group = if settings.hybrid_required { "X25519MLKEM768" } else { "X25519" };
         eprintln!("TLS 1.3 enabled ({group}, {suites})");
     }
-    let site = Site::load(&settings.root)?;
+    let site = Site::load_observed(&settings.root, |event| observe(RunObservation::Site(event)))?;
     let (table, blob) = site.as_parts();
     eprintln!("loaded {} files, {} bytes", table.len() / 4, blob.len());
 
@@ -211,7 +220,7 @@ fn run(settings: Settings) -> io::Result<()> {
         credentials.as_ref(),
         &mut events,
         &mut scratch.0,
-        |_, _| {},
+        |position, event| observe(RunObservation::Server { position, event }),
     )
 }
 
@@ -223,7 +232,7 @@ fn main() {
             linux::exit(2);
         }
     };
-    match run(settings) {
+    match run(settings, |_| {}) {
         Ok(()) => linux::exit(0),
         Err(err) => {
             eprintln!("server: {err}");
