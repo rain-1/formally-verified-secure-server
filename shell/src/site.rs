@@ -101,15 +101,6 @@ fn admitted_segment_end(segment: &[u8], prefix_len: usize, capacity: usize) -> O
     (end != 0).then_some(end as usize)
 }
 
-// Model the native result for the key buffers used by the walk.
-#[cfg(kani)]
-fn admitted_segment_end(segment: &[u8], prefix_len: usize, capacity: usize) -> Option<usize> {
-    if !admissible(segment) {
-        return None;
-    }
-    segment_end(prefix_len, segment.len(), capacity)
-}
-
 /// The four table words for a key at `start` followed by a body of `size`
 /// bytes, if both end within the snapshot limit.
 fn entry_words(start: usize, key_len: usize, size: u64) -> Option<[u32; 4]> {
@@ -180,6 +171,16 @@ fn walk<T: Tree>(
     let mut dir = T::enter(entry)?;
     while let Some(name) = dir.next()? {
         let segment = T::name_bytes(&name);
+        // Kani uses the native contract's name and capacity checks directly.
+        #[cfg(kani)]
+        if !admissible(segment) {
+            continue;
+        }
+        #[cfg(kani)]
+        let Some(end) = segment_end(prefix_len, segment.len(), key.len()) else {
+            continue;
+        };
+        #[cfg(not(kani))]
         let Some(end) = admitted_segment_end(segment, prefix_len, key.len()) else {
             continue;
         };
