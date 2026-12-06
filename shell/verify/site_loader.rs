@@ -103,7 +103,7 @@ impl From<SnapshotError> for ModelError {
     }
 }
 
-struct ModelDir<'a> {
+struct ModelDir<'a, const REGULAR_ENTRIES: bool = false> {
     tree: &'a Nodes,
     node: usize,
     position: usize,
@@ -119,7 +119,7 @@ struct ModelEntry<'a> {
     node: usize,
 }
 
-impl<'a> Tree for ModelDir<'a> {
+impl<'a, const REGULAR_ENTRIES: bool> Tree for ModelDir<'a, REGULAR_ENTRIES> {
     type Name = ModelName;
     type Entry = ModelEntry<'a>;
     type Error = ModelError;
@@ -160,7 +160,11 @@ impl<'a> Tree for ModelDir<'a> {
     }
 
     fn kind(&self, name: &ModelName) -> Option<libc::mode_t> {
-        self.tree[name.node].kind
+        if REGULAR_ENTRIES {
+            Some(libc::S_IFREG)
+        } else {
+            self.tree[name.node].kind
+        }
     }
 
     fn open(&self, name: &ModelName, directory: bool) -> Result<ModelEntry<'a>, ModelError> {
@@ -426,7 +430,7 @@ fn walk_propagates_the_first_fault() {
             assert_eq!(size, 0);
             assert!(!found[n] && !found[2]);
             found[n] = true;
-            ModelDir::read_exact(file, &mut [])
+            ModelDir::<false>::read_exact(file, &mut [])
         },
     );
 
@@ -458,6 +462,85 @@ fn walk_propagates_the_first_fault() {
     assert_eq!(result.err(), expected);
     assert_eq!(found[1], reaches_first && reports_first);
     assert_eq!(found[2], reaches_last);
+}
+
+fn assert_key(observed: &[u8], expected: &[u8]) {
+    assert_eq!(observed.len(), expected.len());
+    for index in 0..expected.len() {
+        assert_eq!(observed[index], expected[index]);
+    }
+}
+
+/// The walk reports the descriptor operations and visits the file in that
+/// same order. A failed operation leaves the prefix reported so far.
+#[kani::proof]
+#[kani::unwind(3)]
+fn walk_reports_ordered_directory_observations() {
+    let name: u8 = kani::any_where(|name: &u8| admits(*name));
+    let first = Node {
+        body_len: kani::any_where(|len: &usize| *len <= 1),
+        body: kani::any(),
+        metadata_fails: kani::any(),
+        read_fails: kani::any(),
+        ..empty_regular_file(name)
+    };
+    let root = Node {
+        kind: Some(libc::S_IFDIR),
+        opened_regular: false,
+        child_count: 1,
+        enter_fails: kani::any(),
+        readdir_fails: kani::any(),
+        readdir_fail_at: kani::any_where(|at: &usize| *at <= 1),
+        ..empty_regular_file(b'r')
+    };
+    let tree = [root, first, first, first];
+    let step = std::cell::Cell::new(0);
+    let result = walk::<ModelDir<'_, true>, _>(
+        ModelEntry {
+            tree: &tree,
+            node: 0,
+        },
+        &mut [0; 2],
+        0,
+        0,
+        &mut |event| {
+            use DirectoryObservation::*;
+            use SiteObservation::Directory;
+            match (step.get(), event) {
+                (0, Directory(Entered(0)))
+                | (3, Directory(Opened(Some(1))))
+                | (6, Directory(Ended(0))) => {}
+                (1, Directory(Name(observed))) => assert_key(observed, &[name]),
+                (2, Directory(Kind(kind))) => assert_eq!(kind, Some(libc::S_IFREG)),
+                (4, Directory(FileLength(size))) => assert_eq!(size, Some(first.body_len as u64)),
+                _ => unreachable!("unexpected walk report"),
+            }
+            step.set(step.get() + 1);
+        },
+        &mut |file, key, size, _| {
+            assert_eq!(step.get(), 5);
+            assert_eq!(file.node, 1);
+            assert_key(key, &[name]);
+            assert_eq!(size, first.body_len as u64);
+            step.set(6);
+            ModelDir::<true>::read_exact(file, &mut [0; 1][..first.body_len])
+        },
+    );
+    let (expected_error, expected_steps) = if root.enter_fails {
+        (Some(ModelError::Enter(0)), 0)
+    } else if root.readdir_fails && root.readdir_fail_at == 0 {
+        (Some(ModelError::ReadDirectory(0)), 1)
+    } else if first.metadata_fails {
+        (Some(ModelError::Metadata(1)), 4)
+    } else if first.read_fails {
+        (Some(ModelError::ReadFile(1)), 6)
+    } else if root.readdir_fails {
+        (Some(ModelError::ReadDirectory(0)), 6)
+    } else {
+        (None, 7)
+    };
+    assert_eq!(result.err(), expected_error);
+    assert_eq!(step.get(), expected_steps);
 }
 
 /// A bounded append preserves the old bytes and words, writes the new key and

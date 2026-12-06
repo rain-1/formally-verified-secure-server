@@ -164,6 +164,7 @@ verify-shell-startup:
 	  --harness site::loader_proof::append_extends_the_tiled_snapshot \
 	  --harness site::loader_proof::entry_words_are_exact_and_bounded \
 	  --harness site::loader_proof::table_length_fits_http_abi_after_each_append \
+	  --harness site::loader_proof::walk_reports_ordered_directory_observations \
 	  --harness site::loader_proof::admissible_segments_are_routable \
 	  --harness site::loader_proof::one_byte_admissibility_is_exact \
 	  --harness site::loader_proof::walk_reports_the_snapshot_files \
