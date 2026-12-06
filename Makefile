@@ -42,7 +42,7 @@ FST_PQC_CORE := $(addprefix src/,Tls.Flight.fst Tls.Server.fst Tls.Conn.fst)
 FST_PQC_PEER := src/Tls.PqcPeerWire.fst src/Tls.PqcPeer.fst src/Tls.PqcReceive.fst
 FST_PQC_PROOFS := src/Tls.PqcFinished.fst $(FST_PQC_PEER)
 FST_AES_MODEL := src/Tls.ByteXor.fst src/Tls.AesCounter.fst src/Tls.AesGcm.fsti src/Tls.AesGcm.fst
-FST_PROOFS := src/Site.Traversal.fst src/Tls.Sequence.fst src/Tls.ReceiveHistory.fst src/Tls.SocketIngress.fst src/Tls.SocketEgress.fst \
+FST_PROOFS := src/Site.Traversal.fst src/Site.Snapshot.fst src/Tls.Sequence.fst src/Tls.ReceiveHistory.fst src/Tls.SocketIngress.fst src/Tls.SocketEgress.fst \
   src/Tls.ResponseChunk.fst src/Tls.ReplyRetirement.fst src/Tls.ConnectionLifetime.fst \
   src/Tls.DriverProgress.fst src/Tls.HandshakeDriver.fst src/Tls.DriverBytes.fst \
   src/Tls.HandshakeBytes.fst src/Tls.ApplicationDriver.fst \
@@ -163,6 +163,7 @@ verify-shell-startup:
 	  --bin secure-web-server --exact \
 	  --harness site::loader_proof::append_extends_the_tiled_snapshot \
 	  --harness site::loader_proof::entry_words_are_exact_and_bounded \
+	  --harness site::loader_proof::table_length_fits_http_abi_after_each_append \
 	  --harness site::loader_proof::admissible_segments_are_routable \
 	  --harness site::loader_proof::one_byte_admissibility_is_exact \
 	  --harness site::loader_proof::walk_reports_the_snapshot_files \

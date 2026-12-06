@@ -181,14 +181,15 @@ impl<'a> Tree for ModelDir<'a> {
 
     fn read_exact(entry: &mut ModelEntry, body: &mut [u8]) -> Result<(), ModelError> {
         let node = &entry.tree[entry.node];
-        if node.read_fails {
-            return Err(ModelError::ReadFile(entry.node));
-        }
         assert_eq!(body.len(), node.body_len);
         if node.body_len == 1 {
             body[0] = node.body;
         }
-        Ok(())
+        if node.read_fails {
+            Err(ModelError::ReadFile(entry.node))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -487,12 +488,15 @@ fn append_extends_the_tiled_snapshot() {
     };
     let result = site.add::<ModelDir>(&mut file, &key[..key_len], node.body_len as u64);
     assert_eq!(result.is_ok(), !node.read_fails);
-    if result.is_err() {
-        return;
-    }
     let (entries, blob) = site.as_parts();
     let old_entries = if prior { 4 } else { 0 };
-    assert_eq!(entries.len(), old_entries + 4);
+    assert_eq!(
+        entries.len(),
+        old_entries + if result.is_ok() { 4 } else { 0 }
+    );
+    if result.is_err() {
+        assert_eq!(blob.len(), old_len);
+    }
     if prior {
         assert!(entries[0] == 0 && entries[1] == 1 && entries[2] == 1);
         assert_eq!(entries[3], prior_body_len as u32);
@@ -500,6 +504,9 @@ fn append_extends_the_tiled_snapshot() {
         if prior_body_len == 1 {
             assert_eq!(blob[1], prior_body);
         }
+    }
+    if result.is_err() {
+        return;
     }
     let start = entries[old_entries] as usize;
     let klen = entries[old_entries + 1] as usize;
@@ -554,5 +561,22 @@ fn entry_words_are_exact_and_bounded() {
         None => {
             assert!(start as u128 + key_len as u128 + size as u128 > BLOB_LIMIT as u128);
         }
+    }
+}
+
+#[kani::proof]
+fn table_length_fits_http_abi_after_each_append() {
+    let current: usize = kani::any();
+    let total = current as u128 + 4;
+    match table_len_after_append(current) {
+        Some(next) => {
+            assert_eq!(next as u128, total);
+            assert!(next <= u32::MAX as usize);
+            if current % 4 == 0 {
+                assert_eq!(next % 4, 0);
+                assert_eq!(((next as u32) / 4) * 4, next as u32);
+            }
+        }
+        None => assert!(total > u32::MAX as u128),
     }
 }

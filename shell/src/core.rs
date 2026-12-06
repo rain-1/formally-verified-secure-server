@@ -82,7 +82,7 @@ pub fn request(
     let mut result = [0; 10];
     let (entries, blob) = site.as_parts();
     let request_len = request.len() as u32;
-    let entry_count = (entries.len() / 4) as u32;
+    let entry_count = u32::try_from(entries.len()).map_err(|_| invalid_result())? / 4;
     let blob_len = blob.len() as u32;
     // The site owns disjoint table and blob allocations. Request, header, and
     // the local result are separate from these allocations and each other.

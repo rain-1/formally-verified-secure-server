@@ -24,6 +24,7 @@ const MAX_DEPTH: usize = 16;
 const KEY_LIMIT: usize = 1024;
 /// Every key and body offset ends at or below this bound.
 const BLOB_LIMIT: u64 = 0x7fff_ffff;
+const WORDS_PER_ENTRY: usize = 4;
 
 pub struct Site {
     // Four words per file: key offset and length, then body offset and length.
@@ -113,6 +114,12 @@ fn entry_words(start: usize, key_len: usize, size: u64) -> Option<[u32; 4]> {
     Some([start as u32, key_len as u32, body as u32, size as u32])
 }
 
+// The HTTP ABI represents the length of the entire table in 32-bit words.
+fn table_len_after_append(table_len: usize) -> Option<usize> {
+    let next = table_len.checked_add(WORDS_PER_ENTRY)?;
+    u32::try_from(next).ok().map(|len| len as usize)
+}
+
 impl Site {
     pub fn load(root: &Path) -> io::Result<Self> {
         let root = OpenOptions::new()
@@ -140,6 +147,8 @@ impl Site {
 
     /// Append `key` and the file's `size` bytes to the blob and record them.
     fn add<T: Tree>(&mut self, file: &mut T::Entry, key: &[u8], size: u64) -> Result<(), T::Error> {
+        let table_len = self.entries.len();
+        let next_table_len = table_len_after_append(table_len).ok_or(SnapshotError::Limit)?;
         let start = self.blob.len();
         let words = entry_words(start, key.len(), size).ok_or(SnapshotError::Limit)?;
         let body = start + key.len();
@@ -148,11 +157,14 @@ impl Site {
             .try_reserve(key.len() + size)
             .map_err(SnapshotError::Allocation)?;
         self.entries
-            .try_reserve(4)
+            .try_reserve(next_table_len - table_len)
             .map_err(SnapshotError::Allocation)?;
         self.blob.extend_from_slice(key);
         self.blob.resize(body + size, 0);
-        T::read_exact(file, &mut self.blob[body..])?;
+        if let Err(error) = T::read_exact(file, &mut self.blob[body..]) {
+            self.blob.truncate(start);
+            return Err(error);
+        }
         self.entries.extend(words);
         Ok(())
     }
