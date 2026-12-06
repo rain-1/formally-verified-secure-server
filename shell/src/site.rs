@@ -14,7 +14,8 @@ mod loader_proof;
 
 #[cfg(not(kani))]
 extern "C" {
-    fn Site_Key_segment_end(name: *const u8, len: u32, prefix: u32, capacity: u32) -> u32;
+    fn Site_Key_prepare(name: *const u8, len: u32, key: *mut u8, capacity: u32, prefix: u32)
+        -> u32;
 }
 
 /// Directories deeper than this below the root are not entered.
@@ -87,17 +88,18 @@ fn segment_end(prefix_len: usize, segment_len: usize, capacity: usize) -> Option
 }
 
 #[cfg(not(kani))]
-fn admitted_segment_end(segment: &[u8], prefix_len: usize, capacity: usize) -> Option<usize> {
-    let len = u32::try_from(segment.len()).ok()?;
-    if len == 0 {
+fn prepare_key(segment: &[u8], key: &mut [u8], prefix_len: usize) -> Option<usize> {
+    if segment.is_empty() || key.is_empty() {
         return None;
     }
+    let len = u32::try_from(segment.len()).ok()?;
+    let capacity = u32::try_from(key.len()).ok()?;
     let prefix = u32::try_from(prefix_len).ok()?;
-    let capacity = u32::try_from(capacity).ok()?;
 
-    // The slice is live for the call and has exactly `len` readable bytes.
-    // The Low* contract leaves the input buffer and the rest of memory unchanged.
-    let end = unsafe { Site_Key_segment_end(segment.as_ptr(), len, prefix, capacity) };
+    // Both slices are live and disjoint. Their lengths are forwarded exactly.
+    // Only the key slice is writable under the Low* contract.
+    let end =
+        unsafe { Site_Key_prepare(segment.as_ptr(), len, key.as_mut_ptr(), capacity, prefix) };
     (end != 0).then_some(end as usize)
 }
 
@@ -171,7 +173,7 @@ fn walk<T: Tree>(
     let mut dir = T::enter(entry)?;
     while let Some(name) = dir.next()? {
         let segment = T::name_bytes(&name);
-        // Kani uses the native contract's name and capacity checks directly.
+        // Kani models the native check and the exact bytes it writes.
         #[cfg(kani)]
         if !admissible(segment) {
             continue;
@@ -180,8 +182,13 @@ fn walk<T: Tree>(
         let Some(end) = segment_end(prefix_len, segment.len(), key.len()) else {
             continue;
         };
+        #[cfg(kani)]
+        {
+            key[prefix_len..end].copy_from_slice(segment);
+            key[end] = b'/';
+        }
         #[cfg(not(kani))]
-        let Some(end) = admitted_segment_end(segment, prefix_len, key.len()) else {
+        let Some(end) = prepare_key(segment, key, prefix_len) else {
             continue;
         };
         let directory = match dir.kind(&name) {
@@ -192,9 +199,7 @@ fn walk<T: Tree>(
         let Ok(mut file) = dir.open(&name, directory) else {
             continue;
         };
-        key[prefix_len..end].copy_from_slice(segment);
         if directory {
-            key[end] = b'/';
             walk::<T>(file, key, end + 1, depth + 1, file_found)?;
         } else if let Some(size) = T::regular_len(&file)? {
             // Check the opened descriptor as the entry could change after fstatat.
@@ -299,7 +304,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_segment_guard_matches_site_rules() {
+    fn native_key_preparation_matches_site_rules() {
         for byte in 0..=u8::MAX {
             for name in [&[byte][..], &[b'a', byte][..]] {
                 for prefix in [0, KEY_LIMIT - 3, KEY_LIMIT - 2, KEY_LIMIT - 1] {
@@ -308,21 +313,31 @@ mod tests {
                     } else {
                         None
                     };
-                    assert_eq!(admitted_segment_end(name, prefix, KEY_LIMIT), expected);
+                    let mut key = [0x5a; KEY_LIMIT];
+                    let mut expected_key = key;
+                    if let Some(end) = expected {
+                        expected_key[prefix..end].copy_from_slice(name);
+                        expected_key[end] = b'/';
+                    }
+                    assert_eq!(prepare_key(name, &mut key, prefix), expected);
+                    assert_eq!(key, expected_key);
                 }
             }
         }
-        assert_eq!(admitted_segment_end(b"", 0, KEY_LIMIT), None);
-        assert_eq!(admitted_segment_end(b"a", KEY_LIMIT, KEY_LIMIT), None);
-        assert_eq!(
-            admitted_segment_end(b"a", u32::MAX as usize, KEY_LIMIT),
-            None
-        );
+        let original = [0x5a; KEY_LIMIT];
+        let mut key = original;
+        assert_eq!(prepare_key(b"", &mut key, 0), None);
+        assert_eq!(prepare_key(b"a", &mut [], 0), None);
+        assert_eq!(prepare_key(b"a", &mut key, KEY_LIMIT), None);
+        assert_eq!(prepare_key(b"a", &mut key, u32::MAX as usize), None);
         let name = [b'a'; KEY_LIMIT];
+        assert_eq!(prepare_key(&name, &mut key, 0), None);
+        assert_eq!(key, original);
         assert_eq!(
-            admitted_segment_end(&name[..KEY_LIMIT - 1], 0, KEY_LIMIT),
+            prepare_key(&name[..KEY_LIMIT - 1], &mut key, 0),
             Some(KEY_LIMIT - 1)
         );
-        assert_eq!(admitted_segment_end(&name, 0, KEY_LIMIT), None);
+        assert_eq!(key[..KEY_LIMIT - 1], name[..KEY_LIMIT - 1]);
+        assert_eq!(key[KEY_LIMIT - 1], b'/');
     }
 }

@@ -83,6 +83,18 @@ let native_key_guard_matches_model (prefix:H.bytes) (name:bytes) (result:nat)
                    (result <> 0 ==> result == S.length (extend prefix name))) =
   admitted_matches_native name
 
+let native_prepared_key_matches_model (before:H.bytes{S.length before == key_capacity})
+    (after:H.bytes) (name:bytes) (prefix:nat{prefix <= S.length before}) (result:nat)
+  : Lemma (requires Key.prepared_key_result before (S.seq_of_list name) after prefix result)
+          (ensures
+            (let parent = S.slice before 0 prefix in
+             S.slice after 0 prefix == parent /\
+             (result <> 0 <==> admitted name && key_fits parent name) /\
+             (result <> 0 ==>
+               S.slice after 0 result == extend parent name /\
+               S.slice after 0 (result + 1) == descend parent name))) =
+  native_key_guard_matches_model (S.slice before 0 prefix) name result
+
 private let empty : outcome = { files = []; failure = None }
 private let fail (error:fault) : outcome = { files = []; failure = Some error }
 
