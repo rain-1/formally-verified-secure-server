@@ -149,7 +149,12 @@ noextract noeq type batch_progress (aes:bool) (ready:list Batch.raw_event) (inpu
 noextract let rec check_ready_rows (aes:bool) (before:Loop.loop_state aes)
     (ready:list Batch.raw_event) (input:list server_callback) (position:nat)
     (native:Batch.positioned_native_observers aes)
-  : GTot (option (batch_progress aes ready input)) (decreases ready) =
+  : GTot (checked:option (batch_progress aes ready input){
+      Nil? ready ==>
+        (match checked with
+         | Some batch -> batch.consumed == [] /\ batch.pending == input /\
+                         not batch.failed /\ batch.after == before
+         | None -> False)}) (decreases ready) =
   match ready with
   | [] ->
       Some {visited = []; unvisited = []; consumed = []; pending = input; failed = false; after = before}
@@ -197,7 +202,8 @@ noextract noeq type completed_run (aes:bool) (site:Http.http_site) (input:list s
 
 private noextract let prepend_callbacks (#aes:bool) (#site:Http.http_site) (#suffix:list server_callback)
     (prefix:list server_callback) (checked:option (completed_run aes site suffix))
-  : GTot (option (completed_run aes site (List.append prefix suffix))) =
+  : GTot (result:option (completed_run aes site (List.append prefix suffix)){
+      Some? result <==> Some? checked}) =
   match checked with
   | None -> None
   | Some run ->
@@ -207,7 +213,14 @@ private noextract let prepend_callbacks (#aes:bool) (#site:Http.http_site) (#suf
 
 private noextract let check_shutdown (aes:bool) (#site:Http.http_site) (expected:bool)
     (before:Loop.loop_state aes) (earliest:nat) (input:list server_callback)
-  : GTot (option (completed_run aes site input)) =
+  : GTot (checked:option (completed_run aes site input){
+      match input with
+      | [Shutdown success raw] ->
+          Some? checked <==> success == expected /\
+            (match Batch.check_clock_sample aes before earliest raw with
+             | Some at -> Some? (Loop.apply_shutdown_callbacks aes before at [])
+             | None -> False)
+      | _ -> True}) =
   match input with
   | Shutdown success raw :: drops ->
       if success <> expected then None
@@ -227,9 +240,21 @@ private noextract let check_shutdown (aes:bool) (#site:Http.http_site) (expected
 
 private noextract let check_timer (aes:bool) (#site:Http.http_site)
     (before:Batch.iteration_state aes site) (current:Loop.loop_state aes) (input:list server_callback)
-  : GTot (option (after:Batch.iteration_state aes site & consumed:list server_callback &
+  : GTot (checked:option (after:Batch.iteration_state aes site & consumed:list server_callback &
       pending:list server_callback{input == List.append consumed pending /\
-        List.length pending <= List.length input})) =
+        List.length pending <= List.length input}){
+      match input with
+      | Timer raw :: rest ->
+          (match Batch.check_clock_sample aes current before.checked_at raw with
+           | Some at ->
+               not (Batch.timer_due before at) ==>
+                 (match checked with
+                  | Some (| after, consumed, pending |) ->
+                      after == Batch.advance_timer before current at /\
+                      consumed == [Timer raw] /\ pending == rest
+                  | None -> False)
+           | None -> True)
+      | _ -> True}) =
   match input with
   | Timer raw :: rest ->
       (match Batch.check_clock_sample aes current before.checked_at raw with
@@ -284,8 +309,16 @@ noextract let starts_with_site (aes:bool) (site:Http.http_site) (input:list serv
 (* Only a complete TLS run is accepted. The startup observation supplies
    the same site and cipher capability used by replay through shutdown. *)
 noextract let check_run (aes:bool) (input:list server_callback) (captures:Batch.captured_calls)
-  : GTot (option (run:completed_run aes captures.captured_site input{
-      starts_with_site aes captures.captured_site input})) =
+  : GTot (checked:option (run:completed_run aes captures.captured_site input{
+      starts_with_site aes captures.captured_site input}){
+      match input with
+      | Started site tls_aes at :: rest ->
+          if tls_aes = Some aes && site = captures.captured_site then
+            Some? checked <==>
+              Some? (check_started aes (Batch.start_iterations aes site at) rest 1
+                       (Batch.observers_from_captures aes captures))
+          else None? checked
+      | _ -> None? checked}) =
   match input with
   | Started site tls_aes at :: rest ->
       if tls_aes = Some aes && site = captures.captured_site then
@@ -309,7 +342,10 @@ noextract noeq type run_from_directory (aes:bool) (site:Http.http_site)
    first server callback. The directory tree is derived from the load trace. *)
 noextract let check_run_from_directory (aes:bool) (startup:list Directory.observation)
     (input:list server_callback) (captures:Batch.captured_calls)
-  : GTot (option (run_from_directory aes captures.captured_site startup input)) =
+  : GTot (checked:option (run_from_directory aes captures.captured_site startup input){
+      Some? checked <==>
+        Some? (Directory.check_started_site startup (snapshot_of captures.captured_site)) /\
+        Some? (check_run aes input captures)}) =
   match Directory.check_started_site startup (snapshot_of captures.captured_site) with
   | None -> None
   | Some loaded ->
