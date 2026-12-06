@@ -36,7 +36,7 @@ type outcome = {
   failure: option fault;
 }
 
-private let max_depth : nat = 16
+let max_depth : nat = 16
 private let key_capacity : nat = H.max_path
 
 let admitted (name:bytes) : bool =
@@ -44,7 +44,7 @@ let admitted (name:bytes) : bool =
   | [] -> false
   | first :: _ -> first <> H.dot && L.for_all H.is_seg_char name
 
-private let key_fits (prefix:H.bytes) (name:bytes) : bool =
+let key_fits (prefix:H.bytes) (name:bytes) : bool =
   S.length prefix + L.length name < key_capacity
 
 private let rec all_chars_from_indices (name:bytes)
@@ -75,7 +75,7 @@ private let admitted_matches_native (name:bytes)
     FStar.Classical.move_requires backwards ()
 
 private let extend (prefix:H.bytes) (name:bytes) : H.bytes = S.append prefix (S.seq_of_list name)
-private let descend (prefix:H.bytes) (name:bytes) : H.bytes = S.append (extend prefix name) (S.create 1 H.slash)
+let descend (prefix:H.bytes) (name:bytes) : H.bytes = S.append (extend prefix name) (S.create 1 H.slash)
 
 let native_key_guard_matches_model (prefix:H.bytes) (name:bytes) (result:nat)
   : Lemma (requires Key.segment_end_result (S.seq_of_list name) (S.length prefix) key_capacity result)

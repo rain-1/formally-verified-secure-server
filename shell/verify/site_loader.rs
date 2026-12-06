@@ -276,16 +276,19 @@ fn reported(t: &Nodes, n: usize) -> bool {
 #[kani::proof]
 #[kani::unwind(3)]
 fn walk_reports_the_snapshot_files() {
+    assert_eq!(libc::S_IFDIR, 16384);
+    assert_eq!(libc::S_IFREG, 32768);
     let t = any_tree();
     let mut found = [false; NODES];
-    let result = walk::<ModelDir>(
+    let result = walk::<ModelDir, _>(
         ModelEntry { tree: &t, node: 0 },
         // The longest key in the model is three bytes. The walk reserves one
         // extra byte for a trailing directory separator.
         &mut [0; 4],
         0,
         0,
-        &mut |file: &mut ModelEntry, key: &[u8], size: u64| {
+        &mut |_| {},
+        &mut |file: &mut ModelEntry, key: &[u8], size: u64, _| {
             let n = file.node;
             assert!(reported(&t, n));
             if n == 3 {
@@ -357,7 +360,7 @@ fn walk_respects_depth_limit() {
     let tree = [dir, file, file, file];
     let depth: usize = kani::any();
     let mut seen = false;
-    let result = walk::<ModelDir>(
+    let result = walk::<ModelDir, _>(
         ModelEntry {
             tree: &tree,
             node: 0,
@@ -365,7 +368,8 @@ fn walk_respects_depth_limit() {
         &mut [0; 2],
         0,
         depth,
-        &mut |file, key, _| {
+        &mut |_| {},
+        &mut |file, key, _, _| {
             assert!(!seen);
             assert_eq!(file.node, 1);
             assert_eq!(key.len(), 1);
@@ -405,7 +409,7 @@ fn walk_propagates_the_first_fault() {
     let last = empty_regular_file(b'b');
     let tree = [root, first, last, last];
     let mut found = [false; NODES];
-    let result = walk::<ModelDir>(
+    let result = walk::<ModelDir, _>(
         ModelEntry {
             tree: &tree,
             node: 0,
@@ -413,7 +417,8 @@ fn walk_propagates_the_first_fault() {
         &mut [0; 4],
         0,
         0,
-        &mut |file, key, size| {
+        &mut |_| {},
+        &mut |file, key, size, _| {
             let n = file.node;
             assert!(n == 1 || n == 2);
             assert_eq!(key.len(), 1);

@@ -43,7 +43,19 @@ pub struct Site {
 
 #[derive(Debug)]
 #[allow(dead_code)] // The startup verifier consumes the borrowed observations.
+pub enum DirectoryObservation<'a> {
+    Entered(RawFd),
+    Name(&'a [u8]),
+    Kind(Option<libc::mode_t>),
+    Opened(Option<RawFd>),
+    FileLength(Option<u64>),
+    Ended(RawFd),
+}
+
+#[derive(Debug)]
+#[allow(dead_code)] // The startup verifier consumes the borrowed observations.
 pub enum SiteObservation<'a> {
+    Directory(DirectoryObservation<'a>),
     Read {
         descriptor: RawFd,
         key: &'a [u8],
@@ -176,9 +188,14 @@ impl Site {
             blob: Vec::new(),
         };
         let mut key = [0; KEY_LIMIT];
-        walk::<T>(root, &mut key, 0, 0, &mut |file, key, size| {
-            site.add::<T>(file, key, size, observe)
-        })?;
+        walk::<T, _>(
+            root,
+            &mut key,
+            0,
+            0,
+            observe,
+            &mut |file, key, size, observe| site.add::<T>(file, key, size, observe),
+        )?;
         let (table, blob) = site.as_parts();
         observe(SiteObservation::Finished { table, blob });
         Ok(site)
@@ -264,19 +281,27 @@ impl Site {
 
 /// Visit every admissible regular file below `entry` in readdir order, passing
 /// its opened descriptor, its key, and the length the descriptor reports.
-fn walk<T: Tree>(
+fn walk<T: Tree, O: FnMut(SiteObservation<'_>)>(
     entry: T::Entry,
     key: &mut [u8],
     prefix_len: usize,
     depth: usize,
-    file_found: &mut impl FnMut(&mut T::Entry, &[u8], u64) -> Result<(), T::Error>,
+    observe: &mut O,
+    file_found: &mut impl FnMut(&mut T::Entry, &[u8], u64, &mut O) -> Result<(), T::Error>,
 ) -> Result<(), T::Error> {
     if depth > MAX_DEPTH {
         return Ok(());
     }
+    let descriptor = T::descriptor(&entry);
     let mut dir = T::enter(entry)?;
+    observe(SiteObservation::Directory(DirectoryObservation::Entered(
+        descriptor,
+    )));
     while let Some(name) = dir.next()? {
         let segment = T::name_bytes(&name);
+        observe(SiteObservation::Directory(DirectoryObservation::Name(
+            segment,
+        )));
         // Kani models the native check and the exact bytes it writes.
         #[cfg(kani)]
         if !admissible(segment) {
@@ -295,21 +320,36 @@ fn walk<T: Tree>(
         let Some(end) = prepare_key(segment, key, prefix_len) else {
             continue;
         };
-        let directory = match dir.kind(&name) {
+        let kind = dir.kind(&name);
+        observe(SiteObservation::Directory(DirectoryObservation::Kind(kind)));
+        let directory = match kind {
             Some(libc::S_IFDIR) => true,
             Some(libc::S_IFREG) => false,
             _ => continue,
         };
-        let Ok(mut file) = dir.open(&name, directory) else {
+        let opened = dir.open(&name, directory);
+        observe(SiteObservation::Directory(DirectoryObservation::Opened(
+            opened.as_ref().ok().map(T::descriptor),
+        )));
+        let Ok(mut file) = opened else {
             continue;
         };
         if directory {
-            walk::<T>(file, key, end + 1, depth + 1, file_found)?;
-        } else if let Some(size) = T::regular_len(&file)? {
+            walk::<T, _>(file, key, end + 1, depth + 1, observe, file_found)?;
+        } else {
             // Check the opened descriptor as the entry could change after fstatat.
-            file_found(&mut file, &key[..end], size)?;
+            let size = T::regular_len(&file)?;
+            observe(SiteObservation::Directory(
+                DirectoryObservation::FileLength(size),
+            ));
+            if let Some(size) = size {
+                file_found(&mut file, &key[..end], size, observe)?;
+            }
         }
     }
+    observe(SiteObservation::Directory(DirectoryObservation::Ended(
+        descriptor,
+    )));
     Ok(())
 }
 
@@ -523,10 +563,50 @@ mod tests {
         let mut keys = Vec::new();
         let mut expected_table = Vec::new();
         let mut expected_blob = Vec::new();
+        let mut directories = Vec::new();
+        let mut next_directory = None;
+        let mut last_name = Vec::new();
+        let mut last_kind = None;
+        let mut opened_file = None;
+        let mut file_size = None;
+        let mut saw_hidden_name = false;
         let mut finished = false;
         let site = Site::load_observed(&fixture.0, |event| {
             assert!(!finished);
             match event {
+                SiteObservation::Directory(event) => match event {
+                    DirectoryObservation::Entered(descriptor) => {
+                        assert!(descriptor >= 0);
+                        if !directories.is_empty() {
+                            assert_eq!(next_directory.take(), Some(descriptor));
+                        }
+                        directories.push(descriptor);
+                    }
+                    DirectoryObservation::Name(name) => {
+                        assert!(!directories.is_empty());
+                        last_name = name.to_vec();
+                        last_kind = None;
+                        if name == b".ignored" {
+                            saw_hidden_name = true;
+                        }
+                    }
+                    DirectoryObservation::Kind(kind) => {
+                        assert!(admissible(&last_name));
+                        last_kind = kind;
+                    }
+                    DirectoryObservation::Opened(descriptor) => match last_kind {
+                        Some(libc::S_IFDIR) => next_directory = descriptor,
+                        Some(libc::S_IFREG) => opened_file = descriptor,
+                        _ => panic!("unexpected open"),
+                    },
+                    DirectoryObservation::FileLength(size) => {
+                        assert!(opened_file.is_some());
+                        file_size = size;
+                    }
+                    DirectoryObservation::Ended(descriptor) => {
+                        assert_eq!(directories.pop(), Some(descriptor));
+                    }
+                },
                 SiteObservation::Read {
                     descriptor,
                     key,
@@ -534,6 +614,8 @@ mod tests {
                     body,
                 } => {
                     assert!(descriptor >= 0);
+                    assert_eq!(opened_file.take(), Some(descriptor));
+                    assert_eq!(file_size.take(), Some(size));
                     assert_eq!(size, body.len() as u64);
                     match key {
                         b"nested/file" => assert_eq!(body, b"body"),
@@ -565,6 +647,7 @@ mod tests {
                 }
                 SiteObservation::Finished { table, blob } => {
                     assert!(pending.is_none());
+                    assert!(directories.is_empty());
                     assert_eq!(
                         (table, blob),
                         (expected_table.as_slice(), expected_blob.as_slice())
@@ -575,6 +658,7 @@ mod tests {
         })
         .unwrap();
         assert!(finished);
+        assert!(saw_hidden_name);
         assert_eq!(
             site.as_parts(),
             (expected_table.as_slice(), expected_blob.as_slice())
