@@ -41,6 +41,27 @@ pub struct Site {
     blob: Vec<u8>,
 }
 
+#[derive(Debug)]
+#[allow(dead_code)] // The startup verifier consumes the borrowed observations.
+pub enum SiteObservation<'a> {
+    Read {
+        descriptor: RawFd,
+        key: &'a [u8],
+        size: u64,
+        body: &'a [u8],
+    },
+    Published {
+        descriptor: RawFd,
+        words: &'a [u32],
+        key: &'a [u8],
+        body: &'a [u8],
+    },
+    Finished {
+        table: &'a [u32],
+        blob: &'a [u8],
+    },
+}
+
 /// Descriptor-relative directory access used by the loader. `Directory` is
 /// the production implementation; the proof supplies a modeled tree.
 trait Tree: Sized {
@@ -48,6 +69,7 @@ trait Tree: Sized {
     type Entry;
     type Error: From<SnapshotError>;
     fn name_bytes(name: &Self::Name) -> &[u8];
+    fn descriptor(entry: &Self::Entry) -> RawFd;
     /// Take ownership of an opened directory entry and start reading it.
     fn enter(entry: Self::Entry) -> Result<Self, Self::Error>;
     fn next(&mut self) -> Result<Option<Self::Name>, Self::Error>;
@@ -131,22 +153,34 @@ fn table_len_after_append(table_len: usize) -> Option<usize> {
 
 impl Site {
     pub fn load(root: &Path) -> io::Result<Self> {
+        Self::load_observed(root, |_| {})
+    }
+
+    pub fn load_observed(
+        root: &Path,
+        mut observe: impl FnMut(SiteObservation<'_>),
+    ) -> io::Result<Self> {
         let root = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY)
             .open(root)?;
-        Self::load_tree::<Directory>(root)
+        Self::load_tree::<Directory>(root, &mut observe)
     }
 
-    fn load_tree<T: Tree>(root: T::Entry) -> Result<Self, T::Error> {
+    fn load_tree<T: Tree>(
+        root: T::Entry,
+        observe: &mut impl FnMut(SiteObservation<'_>),
+    ) -> Result<Self, T::Error> {
         let mut site = Self {
             entries: Vec::new(),
             blob: Vec::new(),
         };
         let mut key = [0; KEY_LIMIT];
         walk::<T>(root, &mut key, 0, 0, &mut |file, key, size| {
-            site.add::<T>(file, key, size)
+            site.add::<T>(file, key, size, observe)
         })?;
+        let (table, blob) = site.as_parts();
+        observe(SiteObservation::Finished { table, blob });
         Ok(site)
     }
 
@@ -155,11 +189,17 @@ impl Site {
     }
 
     /// Append `key` and the file's `size` bytes to the blob and record them.
-    fn add<T: Tree>(&mut self, file: &mut T::Entry, key: &[u8], size: u64) -> Result<(), T::Error> {
+    fn add<T: Tree>(
+        &mut self,
+        file: &mut T::Entry,
+        key: &[u8],
+        reported_size: u64,
+        observe: &mut impl FnMut(SiteObservation<'_>),
+    ) -> Result<(), T::Error> {
         let table_len = self.entries.len();
         let next_table_len = table_len_after_append(table_len).ok_or(SnapshotError::Limit)?;
         let start = self.blob.len();
-        let words = entry_words(start, key.len(), size).ok_or(SnapshotError::Limit)?;
+        let words = entry_words(start, key.len(), reported_size).ok_or(SnapshotError::Limit)?;
         let body = words[2] as usize;
         let size = words[3] as usize;
         self.blob
@@ -173,6 +213,13 @@ impl Site {
             self.blob.truncate(start);
             return Err(error);
         }
+        let descriptor = T::descriptor(file);
+        observe(SiteObservation::Read {
+            descriptor,
+            key,
+            size: reported_size,
+            body: &self.blob[body..],
+        });
         self.entries.resize(next_table_len, 0);
         #[cfg(kani)]
         {
@@ -205,6 +252,12 @@ impl Site {
                 );
             }
         }
+        observe(SiteObservation::Published {
+            descriptor,
+            words: &self.entries[table_len..],
+            key: &self.blob[start..body],
+            body: &self.blob[body..],
+        });
         Ok(())
     }
 }
@@ -276,6 +329,10 @@ impl Tree for Directory {
 
     fn name_bytes(name: &CString) -> &[u8] {
         name.as_bytes()
+    }
+
+    fn descriptor(entry: &File) -> RawFd {
+        entry.as_raw_fd()
     }
 
     fn enter(file: File) -> io::Result<Self> {
@@ -403,10 +460,12 @@ mod tests {
             blob: Vec::new(),
         };
 
-        site.add::<Directory>(&mut file, b"", 0).unwrap();
-        site.add::<Directory>(&mut file, b"first", contents.len() as u64)
+        site.add::<Directory>(&mut file, b"", 0, &mut |_| {})
             .unwrap();
-        site.add::<Directory>(&mut file, b"empty", 0).unwrap();
+        site.add::<Directory>(&mut file, b"first", contents.len() as u64, &mut |_| {})
+            .unwrap();
+        site.add::<Directory>(&mut file, b"empty", 0, &mut |_| {})
+            .unwrap();
 
         let empty = 5 + contents.len();
         let table = [
@@ -427,8 +486,100 @@ mod tests {
         assert_eq!(site.as_parts(), (&table[..], &blob[..]));
 
         file.seek(SeekFrom::End(-1)).unwrap();
-        let result = site.add::<Directory>(&mut file, b"incomplete", 2);
+        let result = site.add::<Directory>(&mut file, b"incomplete", 2, &mut |_| {
+            panic!("failed read was published")
+        });
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(site.as_parts(), (&table[..], &blob[..]));
+    }
+
+    #[test]
+    fn startup_observations_match_the_loaded_snapshot() {
+        use std::fs;
+        use std::path::PathBuf;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("sws-site-observed-{}-{stamp}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let fixture = Fixture(root);
+        fs::create_dir(fixture.0.join("nested")).unwrap();
+        fs::write(fixture.0.join("nested/file"), b"body").unwrap();
+        fs::write(fixture.0.join("empty"), b"").unwrap();
+        fs::write(fixture.0.join(".ignored"), b"hidden").unwrap();
+
+        let mut pending = None;
+        let mut keys = Vec::new();
+        let mut expected_table = Vec::new();
+        let mut expected_blob = Vec::new();
+        let mut finished = false;
+        let site = Site::load_observed(&fixture.0, |event| {
+            assert!(!finished);
+            match event {
+                SiteObservation::Read {
+                    descriptor,
+                    key,
+                    size,
+                    body,
+                } => {
+                    assert!(descriptor >= 0);
+                    assert_eq!(size, body.len() as u64);
+                    match key {
+                        b"nested/file" => assert_eq!(body, b"body"),
+                        b"empty" => assert!(body.is_empty()),
+                        _ => panic!("unexpected snapshot key {key:?}"),
+                    }
+                    assert!(pending
+                        .replace((descriptor, key.to_vec(), body.to_vec()))
+                        .is_none());
+                }
+                SiteObservation::Published {
+                    descriptor,
+                    words,
+                    key,
+                    body,
+                } => {
+                    let previous = pending.take().expect("publication follows its read");
+                    assert_eq!(
+                        (descriptor, key, body),
+                        (previous.0, previous.1.as_slice(), previous.2.as_slice())
+                    );
+                    let start = expected_blob.len() as u32;
+                    let key_len = key.len() as u32;
+                    assert_eq!(words, [start, key_len, start + key_len, body.len() as u32]);
+                    expected_table.extend_from_slice(words);
+                    expected_blob.extend_from_slice(key);
+                    expected_blob.extend_from_slice(body);
+                    keys.push(key.to_vec());
+                }
+                SiteObservation::Finished { table, blob } => {
+                    assert!(pending.is_none());
+                    assert_eq!(
+                        (table, blob),
+                        (expected_table.as_slice(), expected_blob.as_slice())
+                    );
+                    finished = true;
+                }
+            }
+        })
+        .unwrap();
+        assert!(finished);
+        assert_eq!(
+            site.as_parts(),
+            (expected_table.as_slice(), expected_blob.as_slice())
+        );
+        keys.sort();
+        assert_eq!(keys, [b"empty".to_vec(), b"nested/file".to_vec()]);
     }
 }

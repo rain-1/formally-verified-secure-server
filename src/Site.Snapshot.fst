@@ -171,13 +171,24 @@ type file_read = {
   contents: H.bytes;
 }
 
-private let matches_read (report:Walk.file_report) (read:file_read) (file:file_bytes) : prop =
+let matches_read (report:Walk.file_report) (read:file_read) (file:file_bytes) : prop =
   report.Walk.descriptor == read.descriptor /\ report.Walk.size == S.length read.contents /\
   file.key == report.Walk.key /\ file.body == read.contents
 
 let follows_reads (reports:list Walk.file_report) (reads:list file_read) (files:list file_bytes) : prop =
   L.length reports == L.length reads /\ L.length files == L.length reports /\
   (forall (i:nat{i < L.length reports}). matches_read (L.index reports i) (L.index reads i) (L.index files i))
+
+let prepend_read (report:Walk.file_report) (read:file_read) (file:file_bytes)
+    (reports:list Walk.file_report) (reads:list file_read) (files:list file_bytes)
+  : Lemma (requires matches_read report read file /\ follows_reads reports reads files)
+          (ensures follows_reads (report :: reports) (read :: reads) (file :: files)) =
+  let check (i:nat{i < L.length (report :: reports)})
+    : Lemma (matches_read (L.index (report :: reports) i) (L.index (read :: reads) i)
+                         (L.index (file :: files) i)) =
+    if i > 0 then assert (matches_read (L.index reports (i - 1))
+                          (L.index reads (i - 1)) (L.index files (i - 1))) in
+  FStar.Classical.forall_intro check
 
 private let rec match_reads (reports:list Walk.file_report) (reads:list file_read)
   : Tot (option (files:list file_bytes{follows_reads reports reads files})) (decreases reports) =
@@ -189,13 +200,9 @@ private let rec match_reads (reports:list Walk.file_report) (reads:list file_rea
       match match_reads later rest with
       | None -> None
       | Some files ->
-        let all_files = { key = report.Walk.key; body = read.contents } :: files in
-        let check (i:nat{i < L.length reports})
-          : Lemma (matches_read (L.index reports i) (L.index reads i) (L.index all_files i)) =
-          if i > 0 then assert (matches_read (L.index later (i - 1))
-                                (L.index rest (i - 1)) (L.index files (i - 1))) in
-        FStar.Classical.forall_intro check;
-        Some all_files
+        let file = { key = report.Walk.key; body = read.contents } in
+        prepend_read report read file later rest files;
+        Some (file :: files)
     end
   | _, _ -> None
 

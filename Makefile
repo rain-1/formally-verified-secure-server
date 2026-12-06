@@ -42,7 +42,7 @@ FST_PQC_CORE := $(addprefix src/,Tls.Flight.fst Tls.Server.fst Tls.Conn.fst)
 FST_PQC_PEER := src/Tls.PqcPeerWire.fst src/Tls.PqcPeer.fst src/Tls.PqcReceive.fst
 FST_PQC_PROOFS := src/Tls.PqcFinished.fst $(FST_PQC_PEER)
 FST_AES_MODEL := src/Tls.ByteXor.fst src/Tls.AesCounter.fst src/Tls.AesGcm.fsti src/Tls.AesGcm.fst
-FST_PROOFS := src/Site.Traversal.fst src/Site.Snapshot.fst src/Tls.Sequence.fst src/Tls.ReceiveHistory.fst src/Tls.SocketIngress.fst src/Tls.SocketEgress.fst \
+FST_PROOFS := src/Site.Traversal.fst src/Site.Snapshot.fst src/Site.Replay.fst src/Tls.Sequence.fst src/Tls.ReceiveHistory.fst src/Tls.SocketIngress.fst src/Tls.SocketEgress.fst \
   src/Tls.ResponseChunk.fst src/Tls.ReplyRetirement.fst src/Tls.ConnectionLifetime.fst \
   src/Tls.DriverProgress.fst src/Tls.HandshakeDriver.fst src/Tls.DriverBytes.fst \
   src/Tls.HandshakeBytes.fst src/Tls.ApplicationDriver.fst \

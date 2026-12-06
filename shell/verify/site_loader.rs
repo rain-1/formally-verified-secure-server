@@ -128,6 +128,10 @@ impl<'a> Tree for ModelDir<'a> {
         &name.name
     }
 
+    fn descriptor(entry: &ModelEntry) -> RawFd {
+        entry.node as RawFd
+    }
+
     fn enter(entry: ModelEntry<'a>) -> Result<Self, ModelError> {
         if entry.tree[entry.node].enter_fails {
             return Err(ModelError::Enter(entry.node));
@@ -486,7 +490,12 @@ fn append_extends_the_tiled_snapshot() {
         tree: &nodes,
         node: 1,
     };
-    let result = site.add::<ModelDir>(&mut file, &key[..key_len], node.body_len as u64);
+    let result = site.add::<ModelDir>(
+        &mut file,
+        &key[..key_len],
+        node.body_len as u64,
+        &mut |_| {},
+    );
     assert_eq!(result.is_ok(), !node.read_fails);
     let (entries, blob) = site.as_parts();
     let old_entries = if prior { 4 } else { 0 };
