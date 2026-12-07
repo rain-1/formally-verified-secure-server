@@ -36,20 +36,32 @@ noeq type server_callback =
   | Shutdown : success:bool -> time:U128.t -> server_callback
   | Dropped of Loop.shutdown_callback
 
+private let decode_guarded_operation (preceding current:Batch.wake_callback Batch.wake_report)
+  : Tot (option (Transcript.guard_sample & Operation.callback_report)) =
+  if preceding.token = current.token && preceding.raw_mask = current.raw_mask then
+    match preceding.observation, current.observation with
+    | Batch.GuardReport raw, Batch.OperationReport report ->
+        (match Transcript.guard_from_callback raw with
+         | Some guard -> Some (guard, report)
+         | None -> None)
+    | _, _ -> None
+  else None
+
+private noextract let receive_guard_matches (phase:nat) (guard:Transcript.guard_sample)
+    (sample:Operation.receive_callback) (call:Abi.receive_call) : GTot bool =
+  let live = guard.snapshot in
+  let input = call.Abi.input in
+  guard.action = Driver.ReceiveTls && live.native_phase = phase && sample.input_phase = phase &&
+  live.gate_open && live.suite = sample.input_suite &&
+  live.aes_enabled = (B.get input.before input.state (U32.v State.o_aesok) = 1uy) &&
+  Seq.length live.queued = 0 && not live.closing &&
+  Operation.receive_callback_matches live.wire live.request sample call
+
 private noextract let receive_capture_matches (phase:nat) (preceding current:Batch.wake_callback Batch.wake_report)
     (entry:Batch.positioned_capture) : GTot bool =
-  match preceding.observation, current.observation, entry.call with
-  | Batch.GuardReport guard, Batch.OperationReport (Operation.ReceiveReport sample), Batch.CapturedReceive call ->
-      (match guard.tls.wire_span, guard.tls.request_span with
-       | Some wire, Some request ->
-           preceding.token = current.token && preceding.raw_mask = current.raw_mask &&
-           guard.selected_action = Driver.ReceiveTls && guard.has_tls &&
-           guard.tls.phase = phase && sample.input_phase = phase &&
-           guard.tls.receiving && guard.tls.negotiated_suite = sample.input_suite &&
-           Seq.length guard.tls.transmit = 0 && not guard.tls.close_queued &&
-           Operation.receive_callback_matches wire request sample call
-       | _, _ -> false)
-  | _, _, _ -> false
+  match decode_guarded_operation preceding current, entry.call with
+  | Some (guard, Operation.ReceiveReport sample), Batch.CapturedReceive call -> receive_guard_matches phase guard sample call
+  | _, _ -> false
 
 noextract noeq type matched_receive (phase:nat) (input:list server_callback) (captures:Batch.captured_calls) (position:pos) = {
   preceding: row:Batch.wake_callback Batch.wake_report{
@@ -111,14 +123,7 @@ private let guarded_operation_at (input:list server_callback) (position:nat)
   else
     match List.nth input (position - 1), List.nth input position with
     | Some (Socket (Batch.WakeCallback preceding)), Some (Socket (Batch.WakeCallback operation)) ->
-        if preceding.token = operation.token && preceding.raw_mask = operation.raw_mask then
-          match preceding.observation, operation.observation with
-          | Batch.GuardReport raw, Batch.OperationReport report ->
-              (match Transcript.guard_from_callback raw with
-               | Some guard -> Some (guard, report)
-               | None -> None)
-          | _, _ -> None
-        else None
+        decode_guarded_operation preceding operation
     | _, _ -> None
 
 private noextract let output_capture_matches (input:list server_callback) (entry:Batch.positioned_capture)
@@ -175,7 +180,11 @@ private noextract let observers_for_stream (aes:bool) (input:list server_callbac
                if output_capture_matches input entry then Some entry else None
            | Batch.CapturedHttp _ ->
                if http_capture_matches input captures.captured_site entry then Some entry else None
-           | Batch.CapturedReceive _ -> Some entry)
+           | Batch.CapturedReceive call ->
+               (match guarded_operation_at input position with
+                | Some (guard, Operation.ReceiveReport sample) ->
+                    if receive_guard_matches sample.Operation.input_phase guard sample call then Some entry else None
+                | _ -> None))
       | None -> None);
   } in
   Batch.observers_from_captures aes checked
@@ -263,10 +272,30 @@ noextract noeq type batch_progress (aes:bool) (ready:list Batch.raw_event) (inpu
   after: Loop.loop_state aes;
 }
 
+private let rec remaining_at (source:list server_callback) (position:nat)
+  : Tot (option (list server_callback)) (decreases source) =
+  if position = 0 then Some source
+  else match source with | [] -> None | _ :: rest -> remaining_at rest (position - 1)
+
+private let rec advance_callback_position (source:list server_callback) (position:nat)
+    (used pending:list server_callback)
+  : Lemma (requires remaining_at source position == Some (List.append used pending))
+          (ensures remaining_at source (position + List.length used) == Some pending)
+          (decreases source) =
+  match source with
+  | [] -> if Cons? used then ()
+  | _ :: rest ->
+      if position = 0 then
+        (match used with
+         | [] -> ()
+         | _ :: tail -> advance_callback_position rest 0 tail pending)
+      else advance_callback_position rest (position - 1) used pending
+
 (* A malformed row rejects the capture. A verified listener error ends
    the batch and leaves the kernel suffix unvisited. *)
 noextract let rec check_ready_rows (aes:bool) (before:Loop.loop_state aes)
-    (ready:list Batch.raw_event) (input:list server_callback) (position:nat)
+    (ready:list Batch.raw_event) (#source:list server_callback) (input:list server_callback)
+    (position:nat{remaining_at source position == Some input})
     (native:Batch.positioned_native_observers aes)
   : GTot (checked:option (batch_progress aes ready input){
       Nil? ready ==>
@@ -301,8 +330,9 @@ noextract let rec check_ready_rows (aes:bool) (before:Loop.loop_state aes)
       | Some (| used, pending, failed, after |) ->
           if failed then
             Some {visited = [first]; unvisited = rest; consumed = used; pending; failed; after}
-          else
-            (match check_ready_rows aes after rest pending (position + List.length used) native with
+          else (
+            advance_callback_position source position used pending;
+            match check_ready_rows aes after rest #source pending (position + List.length used) native with
              | None -> None
              | Some tail ->
                  List.append_assoc used tail.consumed tail.pending;
@@ -389,8 +419,9 @@ private noextract let check_timer (aes:bool) (#site:Http.http_site)
            else Some (| Batch.advance_timer before current at, [Timer raw], rest |))
   | _ -> None
 
-private noextract let rec check_started (aes:bool) (#site:Http.http_site)
-    (before:Batch.iteration_state aes site) (input:list server_callback) (position:nat)
+private noextract let rec check_started (aes:bool) (#site:Http.http_site) (#source:list server_callback)
+    (before:Batch.iteration_state aes site) (input:list server_callback)
+    (position:nat{remaining_at source position == Some input})
     (native:Batch.positioned_native_observers aes{native.site == site})
   : GTot (option (completed_run aes site input)) (decreases (List.length input)) =
   match input with
@@ -403,7 +434,8 @@ private noextract let rec check_started (aes:bool) (#site:Http.http_site)
       (match Events.checked_epoll_batch storage count with
        | None -> prepend_callbacks [notice] (check_shutdown aes false before.current before.checked_at rest)
        | Some ready ->
-           (match check_ready_rows aes before.current (Seq.seq_to_list ready) rest (position + 1) native with
+           advance_callback_position source position [notice] rest;
+           (match check_ready_rows aes before.current (Seq.seq_to_list ready) #source rest (position + 1) native with
             | None -> None
             | Some batch ->
                 if batch.failed then
@@ -415,9 +447,10 @@ private noextract let rec check_started (aes:bool) (#site:Http.http_site)
                    | Some (| after, timer_rows, pending |) ->
                        assert (List.length pending <= List.length rest);
                        List.append_assoc batch.consumed timer_rows pending;
-                       prepend_callbacks (notice :: List.append batch.consumed timer_rows)
-                         (check_started aes after pending
-                           (position + 1 + List.length batch.consumed + List.length timer_rows) native))))
+                       let used = notice :: List.append batch.consumed timer_rows in
+                       advance_callback_position source position used pending;
+                       prepend_callbacks used
+                         (check_started aes #site #source after pending (position + List.length used) native))))
   | _ -> None
 
 noextract let starts_with_site (aes:bool) (site:Http.http_site) (input:list server_callback) : prop =
@@ -434,7 +467,7 @@ noextract let check_run (aes:bool) (input:list server_callback) (captures:Batch.
       | Started site tls_aes at :: rest ->
           if tls_aes = Some aes && site = captures.captured_site then
             Some? checked <==>
-              Some? (check_started aes (Batch.start_iterations aes site at) rest 1
+              Some? (check_started aes #site #input (Batch.start_iterations aes site at) rest 1
                        (observers_for_stream aes input captures))
           else None? checked
       | _ -> None? checked}) =
@@ -443,7 +476,7 @@ noextract let check_run (aes:bool) (input:list server_callback) (captures:Batch.
       if tls_aes = Some aes && site = captures.captured_site then
         let native = observers_for_stream aes input captures in
         (match prepend_callbacks [Started site tls_aes at]
-            (check_started aes (Batch.start_iterations aes site at) rest 1 native) with
+            (check_started aes #site #input (Batch.start_iterations aes site at) rest 1 native) with
          | None -> None
          | Some checked -> Some checked)
       else None

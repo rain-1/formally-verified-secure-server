@@ -292,8 +292,11 @@ private let rec operation_in_body (token:U64.t) (mask:U32.t) (reports:list Trans
   : Lemma (ensures (
       match List.nth reports index with
       | None -> True
-      | Some row -> List.nth (body_callbacks token mask reports tail) (index + index + 1) ==
-          Some (wake_callback_at token mask (OperationReport row.operation))))
+      | Some row ->
+          List.nth (body_callbacks token mask reports tail) (index + index) ==
+            Some (wake_callback_at token mask (GuardReport row.guard)) /\
+          List.nth (body_callbacks token mask reports tail) (index + index + 1) ==
+            Some (wake_callback_at token mask (OperationReport row.operation))))
     (decreases reports) =
   match reports with
   | [] -> ()
@@ -305,6 +308,9 @@ let operation_in_callback_stream (beginning:wake_callback begin_callback)
   : Lemma (match List.nth reports index with
       | None -> True
       | Some row ->
+          List.nth (live_callback_stream beginning reading reports completed table)
+            (first_operation_position 0 (Some? reading) + index + index - 1) ==
+          Some (wake_callback_at beginning.token beginning.raw_mask (GuardReport row.guard)) /\
           List.nth (live_callback_stream beginning reading reports completed table)
             (first_operation_position 0 (Some? reading) + index + index) ==
           Some (wake_callback_at beginning.token beginning.raw_mask (OperationReport row.operation))) =

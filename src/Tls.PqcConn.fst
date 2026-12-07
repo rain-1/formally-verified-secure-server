@@ -32,6 +32,9 @@ let input_hello (st:stb) (tr:trb) (chain:ibuf) (clen:U32.t{U32.v clen = B.length
           (B.loc_union (B.loc_buffer out) (B.loc_buffer res))) h0 h1 /\
         Conn.result_bounds (B.as_seq h1 res) (U32.v inlen) 0 /\
         Conn.handshake_input_result h0 h1 st (B.as_seq h0 inp) res /\
+        (Conn.incomplete_record (B.as_seq h0 inp) ==>
+          B.get h1 res 0 == 0ul /\ B.get h1 res 1 == 0ul /\
+          B.get h1 res 2 == 0ul /\ B.get h1 res 3 == 0ul) /\
         (B.get h1 res 0 == 0ul ==> B.as_seq h1 st == B.as_seq h0 st /\
           B.as_seq h1 tr == B.as_seq h0 tr /\ B.as_seq h1 out == B.as_seq h0 out) /\
         (B.get h1 res 0 <> 0ul /\ B.get h1 res 3 == 0ul ==>

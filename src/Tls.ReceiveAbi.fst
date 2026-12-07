@@ -20,11 +20,20 @@ noextract noeq type receive_mode =
 noextract let entropy_length (mode:receive_mode) : Tot nat =
   match mode with | Records _ -> 96 | HybridHello -> 128
 
+noextract let incomplete_input_result (before after:HS.mem) (st:stb) (tr:trb)
+    (wire out:ibuf) (res:Conn.resb) : prop =
+  Conn.incomplete_record (B.as_seq before wire) ==>
+    B.as_seq after st == B.as_seq before st /\ B.as_seq after tr == B.as_seq before tr /\
+    B.as_seq after out == B.as_seq before out /\
+    B.get after res 0 == 0ul /\ B.get after res 1 == 0ul /\
+    B.get after res 2 == 0ul /\ B.get after res 3 == 0ul
+
 noextract let classical_input_result (before after:HS.mem) (st:stb) (tr:trb)
     (chain:ibuf{B.length chain <= 12000}) (key:ibuf{B.length key == 32}) (rnd:ibuf{B.length rnd == 96})
     (wire:ibuf) (out:ibuf{B.length out == 20480}) (app:ibuf) (res:Conn.resb) : prop =
   Conn.result_bounds (B.as_seq after res) (B.length wire) (B.length app) /\
   Conn.handshake_input_result before after st (B.as_seq before wire) res /\
+  incomplete_input_result before after st tr wire out res /\
   (Conn.input_authentication_failed before st (B.as_seq before wire) ==>
     B.get after res 3 == 1ul /\ B.get after res 2 == 0ul) /\
   (let phase = phase_at before st in
@@ -54,6 +63,7 @@ noextract let hybrid_input_result (before after:HS.mem) (st:stb) (tr:trb)
   phase_at before st == 0uy /\
   Conn.result_bounds (B.as_seq after res) (B.length wire) 0 /\
   Conn.handshake_input_result before after st (B.as_seq before wire) res /\
+  incomplete_input_result before after st tr wire out res /\
   (B.get after res 0 == 0ul ==> B.as_seq after st == B.as_seq before st /\
     B.as_seq after tr == B.as_seq before tr /\ B.as_seq after out == B.as_seq before out) /\
   (B.get after res 0 <> 0ul /\ B.get after res 3 == 0ul ==>
