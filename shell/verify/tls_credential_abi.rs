@@ -87,6 +87,15 @@ mod deployed {
         include!("tls_dispatch.rs");
     }
 
+    #[cfg(kani_dispatch)]
+    mod server_loop {
+        include!("../src/server_loop.rs");
+
+        mod receipt_proof {
+            include!("server_receipts.rs");
+        }
+    }
+
     #[derive(Clone, Copy)]
     struct CredentialCase {
         chain: *const u8,

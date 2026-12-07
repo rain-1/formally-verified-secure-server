@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{hash_map::RandomState, HashMap};
+use std::hash::BuildHasher;
 use std::io;
 
 use crate::connection::{
@@ -131,8 +132,8 @@ mod position_verification {
     include!("../verify/server_positions.rs");
 }
 
-pub struct ServerLoop<'cred, S> {
-    live: HashMap<u64, Box<Connection<'cred, S>>>,
+pub struct ServerLoop<'cred, S, H = RandomState> {
+    live: HashMap<u64, Box<Connection<'cred, S>>, H>,
 }
 
 impl<'cred, S: ConnectionSocket> ServerLoop<'cred, S> {
@@ -141,7 +142,9 @@ impl<'cred, S: ConnectionSocket> ServerLoop<'cred, S> {
             live: HashMap::with_capacity(MAX_CONNECTIONS),
         }
     }
+}
 
+impl<'cred, S: ConnectionSocket, H: BuildHasher> ServerLoop<'cred, S, H> {
     pub fn run<I: ServerIo<Socket = S>>(
         mut self,
         io: &I,

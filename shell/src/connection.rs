@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
 use std::ops::ControlFlow;
 
@@ -80,8 +81,8 @@ pub struct CloseObservation<'a> {
     pub output: &'a [u8],
 }
 
-pub fn dispatch_observed_socket<S: ConnectionSocket>(
-    connections: &mut HashMap<u64, Box<Connection<'_, S>>>,
+pub fn dispatch_observed_socket<S: ConnectionSocket, H: BuildHasher>(
+    connections: &mut HashMap<u64, Box<Connection<'_, S>>, H>,
     id: u64,
     mask: u32,
     site: &Site,

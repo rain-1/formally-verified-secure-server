@@ -4,6 +4,7 @@
 #   make verify-pqc-abi   verify the Rust ML-KEM adapter with Kani
 #   make verify-shell-tls   verify Rust TLS ingress, queued writes, and startup credentials with Kani
 #   make verify-shell-dispatch   check the bounded TLS wake and writable resumption harness
+#   make verify-shell-receipts   run the bounded server-loop receipt harnesses
 #   make verify-shell-table   check token routing in a bounded Rust connection table
 #   make verify-shell-startup   verify the sandbox policy and the site loader with Kani
 #   make verify-aes-backend   verify the vendored AES-GCM dispatch with CBMC
@@ -19,6 +20,7 @@ FSTAR := $(E)/bin/fstar.exe
 KRML := $(E)/bin/krml
 KANI ?= kani
 CARGO_KANI ?= cargo kani
+RECEIPT_HARNESS ?= live_loop_positions_
 GOTO_CC ?= goto-cc
 CBMC ?= cbmc
 CACHE := _build/cache
@@ -94,7 +96,7 @@ CORE_INCLUDE_DIRS := _build/c csrc/hacl csrc/krml csrc/everparse
 RUST_LINK := $(RUST_LIBS) $(addprefix -C link-arg=,$(LDFLAGS))
 export PATH := $(E)/bin:$(PATH)
 
-.PHONY: verify verify-pqc verify-pqc-abi verify-shell-tls verify-shell-dispatch verify-shell-table verify-shell-startup verify-aes-backend verify-aes-backend-deployment c native server server-static test-pqc test-matrix fuzz timing ct-trace clean
+.PHONY: verify verify-pqc verify-pqc-abi verify-shell-tls verify-shell-dispatch verify-shell-receipts verify-shell-table verify-shell-startup verify-aes-backend verify-aes-backend-deployment c native server server-static test-pqc test-matrix fuzz timing ct-trace clean
 verify:
 	@mkdir -p $(CACHE)
 	@for source in $(VALE_SOURCES) $(FST_AES_MODEL) $(FST_SOURCES) $(FST_PQC_SOURCES) $(FST_PROOFS) $(FST_PQC_PROOFS); do \
@@ -156,6 +158,13 @@ verify-shell-dispatch:
 	  $(KANI) -Z stubbing -Z unstable-options --target-dir _build/kani/dispatch --no-assertion-reach-checks \
 	    --harness flight_retry_retains_exact_bytes_for_the_writable_wake shell/verify/tls_credential_abi.rs \
 	    --cbmc-args --symex-cache-dereferences
+
+verify-shell-receipts:
+	ulimit -S -s 262144 && \
+	  RUSTFLAGS="$(strip $(RUSTFLAGS) --edition=2021 --cfg=kani_dispatch --check-cfg=cfg(kani_dispatch) --check-cfg=cfg(test))" \
+	  $(KANI) -Z stubbing -Z unstable-options --target-dir _build/kani/server-receipts --no-assertion-reach-checks \
+	    --harness "$(RECEIPT_HARNESS)" shell/verify/tls_credential_abi.rs \
+	    --cbmc-args --symex-cache-dereferences --arrays-uf-always
 
 verify-shell-table:
 	$(KANI) --target-dir _build/kani/poll-table shell/verify/connection_table.rs
