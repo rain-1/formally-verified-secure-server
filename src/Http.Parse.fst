@@ -493,8 +493,62 @@ let do_header b lo hi res =
   end
 #pop-options
 
+noextract let field_excludes_cr (s:S.seq U8.t) (lo:nat)
+  (hi:nat{lo <= hi /\ hi <= S.length s}) (hosts:nat) (before after:U32.t)
+  : Lemma (requires valid_field s lo hi hosts before after)
+    (ensures forall (p:nat{lo <= p /\ p < hi}). S.index s p <> 13uy)
+  = let at_colon (c:nat{lo < c /\ c < hi})
+      : Lemma (requires field_at_colon s lo c hi hosts before after)
+        (ensures forall (p:nat{lo <= p /\ p < hi}). S.index s p <> 13uy)
+      = assert_norm (~(is_tchar 13uy) /\ ~(is_val 13uy)) in
+    FStar.Classical.forall_intro (FStar.Classical.move_requires at_colon)
+
+noextract let header_fields_tail (s:S.seq U8.t) (lo e:nat)
+  (hi:nat{lo <= e /\ e + 2 <= hi /\ hi <= S.length s})
+  (fuel hosts:nat) (before after:U32.t) : prop =
+  exists (n:nat{n <= hosts}) (next:U32.t).
+    valid_field s lo e n before next /\
+    header_fields s (e + 2) hi fuel (hosts - n) next after
+
+noextract let header_fields_first_line (s:S.seq U8.t) (lo:nat)
+  (hi:nat{lo < hi /\ hi <= S.length s}) (found:nat{lo <= found /\ found <= hi})
+  (fuel:pos) (hosts:nat) (before after:U32.t)
+  : Lemma (requires header_fields s lo hi fuel hosts before after /\
+      (found < hi ==> found + 2 <= hi /\ crlf_at s found) /\
+      (forall (p:nat{lo <= p /\ p < found /\ p + 2 <= hi}). ~(crlf_at s p)))
+    (ensures found + 2 <= hi /\ header_fields_tail s lo found hi (fuel - 1) hosts before after)
+  = let witness (e:nat{lo <= e /\ e + 2 <= hi})
+      (n:nat{n <= hosts}) (next:U32.t) : prop =
+      valid_field s lo e n before next /\ crlf_at s e /\
+      header_fields s (e + 2) hi (fuel - 1) (hosts - n) next after in
+    let at_end (e:nat{lo <= e /\ e + 2 <= hi}) : Lemma
+      (forall (n:nat{n <= hosts}) (next:U32.t). witness e n next ==> found == e)
+      = let at_hosts (n:nat{n <= hosts}) : Lemma
+          (forall (next:U32.t). witness e n next ==> found == e)
+          = let at_close (next:U32.t) : Lemma (requires witness e n next) (ensures found == e)
+              = if found < e then field_excludes_cr s lo e n before next
+                else if e < found then assert (~(crlf_at s e)) in
+            FStar.Classical.forall_intro (FStar.Classical.move_requires at_close) in
+        FStar.Classical.forall_intro at_hosts in
+    FStar.Classical.forall_intro at_end
+
+noextract let header_fields_tail_matches (s:S.seq U8.t) (lo e:nat)
+  (hi:nat{lo <= e /\ e + 2 <= hi /\ hi <= S.length s})
+  (fuel hosts added:nat) (before current after:U32.t)
+  : Lemma (requires header_fields_tail s lo e hi fuel hosts before after /\
+      valid_field s lo e added before current)
+    (ensures added <= hosts /\ header_fields s (e + 2) hi fuel (hosts - added) current after)
+  = let at_hosts (n:nat{n <= hosts}) : Lemma
+      (forall (next:U32.t). valid_field s lo e n before next ==> n == added /\ next == current)
+      = let at_close (next:U32.t) : Lemma (requires valid_field s lo e n before next)
+          (ensures n == added /\ next == current)
+          = valid_field_result_unique s lo e n added before next current in
+        FStar.Classical.forall_intro (FStar.Classical.move_requires at_close) in
+    FStar.Classical.forall_intro at_hosts
+
 (* Iterate over [pos, hend+2), where hend points to the final CRLFCRLF.
    Each step uses one unit of fuel and adds at most one Host to the count. *)
+#push-options "--split_queries always"
 val scan_headers : b:ibuf -> hend:idx b{U32.v hend + 4 <= B.length b}
   -> pos:idx b{U32.v pos <= U32.v hend + 2} -> res:resbuf -> fuel:U32.t
   -> Stack unit
@@ -506,28 +560,90 @@ val scan_headers : b:ibuf -> hend:idx b{U32.v hend + 4 <= B.length b}
         (B.get h1 res 7 == 0ul ==> B.get h0 res 7 == 0ul /\
           header_fields (B.as_seq h0 b) (U32.v pos) (U32.v hend + 2) (U32.v fuel)
             (U32.v (B.get h1 res 6) - U32.v (B.get h0 res 6))
-           (B.get h0 res 5) (B.get h1 res 5)))
+           (B.get h0 res 5) (B.get h1 res 5)) /\
+        (forall (hosts:nat) (close:U32.t).
+          B.get h0 res 7 == 0ul /\
+          header_fields (B.as_seq h0 b) (U32.v pos) (U32.v hend + 2) (U32.v fuel)
+            hosts (B.get h0 res 5) close ==>
+          B.get h1 res 7 == 0ul /\
+          U32.v (B.get h1 res 6) == U32.v (B.get h0 res 6) + hosts /\
+          B.get h1 res 5 == close))
      (decreases (U32.v fuel))
 let rec scan_headers b hend pos res fuel =
   let lim = U32.add hend 2ul in
   if pos = lim then ()
   else if fuel = 0ul then B.upd res 7ul 1ul
   else begin
+    let h0 = get () in
     let le = find_crlf b lim pos in
+    let s () : GTot (S.seq U8.t) = B.as_seq h0 b in
+    let prev () : GTot U32.t = B.get h0 res 5 in
+    let from_grammar (hosts:nat) : Lemma
+      (forall (close:U32.t).
+        header_fields (s ()) (U32.v pos) (U32.v lim) (U32.v fuel) hosts (prev ()) close ==>
+        U32.v le + 2 <= U32.v lim /\
+        header_fields_tail (s ()) (U32.v pos) (U32.v le) (U32.v lim) (U32.v fuel - 1) hosts (prev ()) close)
+      = let at_close (close:U32.t) : Lemma
+          (requires header_fields (s ()) (U32.v pos) (U32.v lim) (U32.v fuel) hosts (prev ()) close)
+          (ensures U32.v le + 2 <= U32.v lim /\
+            header_fields_tail (s ()) (U32.v pos) (U32.v le) (U32.v lim) (U32.v fuel - 1) hosts (prev ()) close)
+          = header_fields_first_line (s ()) (U32.v pos) (U32.v lim) (U32.v le) (U32.v fuel)
+              hosts (prev ()) close in
+        FStar.Classical.forall_intro (FStar.Classical.move_requires at_close) in
+    FStar.Classical.forall_intro from_grammar;
     if le = lim then B.upd res 7ul 1ul   (* no terminator: cannot happen, be safe *)
     else begin
-      let h0 = get () in
+      assert (U32.v pos <= U32.v le /\ U32.v le + 2 <= U32.v lim /\ U32.v lim <= S.length (s ()));
       do_header b pos le res;
       let h1 = get () in
+      let added () : GTot nat = U32.v (B.get h1 res 6) - U32.v (B.get h0 res 6) in
+      let current () : GTot U32.t = B.get h1 res 5 in
+      let remaining (hosts:nat) (close:U32.t) : prop =
+        if added () <= hosts then
+          header_fields (s ()) (U32.v le + 2) (U32.v lim) (U32.v fuel - 1) (hosts - added ()) (current ()) close
+        else False in
+      let next_fields (hosts:nat) : Lemma
+        (forall (close:U32.t).
+          B.get h0 res 7 == 0ul /\
+          header_fields_tail (s ()) (U32.v pos) (U32.v le) (U32.v lim) (U32.v fuel - 1) hosts (prev ()) close ==>
+          B.get h1 res 7 == 0ul /\ remaining hosts close)
+        = let at_close (close:U32.t) : Lemma
+            (requires B.get h0 res 7 == 0ul /\
+              header_fields_tail (s ()) (U32.v pos) (U32.v le) (U32.v lim) (U32.v fuel - 1) hosts (prev ()) close)
+            (ensures B.get h1 res 7 == 0ul /\ remaining hosts close)
+            = assert (allowed_field (s ()) (U32.v pos) (U32.v le) (prev ()));
+              assert (U32.v pos <= U32.v le /\ U32.v le + 2 <= U32.v lim /\ U32.v lim <= S.length (s ()));
+              header_fields_tail_matches (s ()) (U32.v pos) (U32.v le) (U32.v lim) (U32.v fuel - 1)
+                hosts (added ()) (prev ()) (current ()) close in
+          FStar.Classical.forall_intro (FStar.Classical.move_requires at_close) in
+      FStar.Classical.forall_intro next_fields;
       scan_headers b hend (U32.add le 2ul) res (U32.sub fuel 1ul);
       let h2 = get () in
       assert (B.as_seq h0 b == B.as_seq h1 b);
+      let complete (hosts:nat) : Lemma
+        (forall (close:U32.t).
+          B.get h0 res 7 == 0ul /\
+          header_fields (s ()) (U32.v pos) (U32.v lim) (U32.v fuel) hosts (prev ()) close ==>
+          B.get h2 res 7 == 0ul /\ U32.v (B.get h2 res 6) == U32.v (B.get h0 res 6) + hosts /\
+          B.get h2 res 5 == close)
+        = let at_close (close:U32.t) : Lemma
+            (requires B.get h0 res 7 == 0ul /\
+              header_fields (s ()) (U32.v pos) (U32.v lim) (U32.v fuel) hosts (prev ()) close)
+            (ensures B.get h2 res 7 == 0ul /\ U32.v (B.get h2 res 6) == U32.v (B.get h0 res 6) + hosts /\
+              B.get h2 res 5 == close)
+            = assert (B.get h1 res 7 == 0ul /\ remaining hosts close);
+              assert (added () <= hosts);
+              assert (header_fields (B.as_seq h1 b) (U32.v le + 2) (U32.v lim) (U32.v fuel - 1)
+                (hosts - added ()) (current ()) close) in
+          FStar.Classical.forall_intro (FStar.Classical.move_requires at_close) in
+      FStar.Classical.forall_intro complete;
       assert (B.get h2 res 7 == 0ul ==>
         header_fields (B.as_seq h0 b) (U32.v pos) (U32.v lim) (U32.v fuel)
           (U32.v (B.get h2 res 6) - U32.v (B.get h0 res 6))
           (B.get h0 res 5) (B.get h2 res 5))
     end
   end
+#pop-options
 
 val parse : req:ibuf -> n:U32.t{B.length req = U32.v n /\ U32.v n <= 8192} -> res:resbuf
   -> Stack unit
