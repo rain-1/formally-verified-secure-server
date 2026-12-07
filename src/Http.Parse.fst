@@ -645,6 +645,147 @@ let rec scan_headers b hend pos res fuel =
   end
 #pop-options
 
+#push-options "--split_queries always"
+noextract let literal_bytes (lit:Lit.ascii_string) =
+  List.Tot.map Lit.u8_of_ascii_char (Lit.ascii_chars_of_ascii_string lit)
+
+noextract let literal_byte (lit:Lit.ascii_string) (i:nat{i < List.Tot.length (literal_bytes lit)})
+  : Lemma (S.index (Lit.u8s_of_ascii_string lit) i == List.Tot.index (literal_bytes lit) i)
+  = FStar.Seq.Properties.lemma_seq_of_list_index (literal_bytes lit) i
+
+noextract let literal_excludes_cr (lit:Lit.ascii_string)
+  : Lemma (requires List.Tot.for_all (fun c -> c <> 13uy) (literal_bytes lit))
+    (ensures forall (i:nat{i < S.length (Lit.u8s_of_ascii_string lit)}).
+      S.index (Lit.u8s_of_ascii_string lit) i <> 13uy)
+  = Http.Spec.forall_index (fun c -> c <> 13uy) (literal_bytes lit);
+    let prove (i:nat{i < S.length (Lit.u8s_of_ascii_string lit)})
+      : Lemma (S.index (Lit.u8s_of_ascii_string lit) i <> 13uy)
+      = literal_byte lit i in
+    FStar.Classical.forall_intro prove
+
+noextract let request_line_literals ()
+  : Lemma (
+      S.length (Lit.u8s_of_ascii_string get_method) == 4 /\
+      S.length (Lit.u8s_of_ascii_string head_method) == 5 /\
+      S.length (Lit.u8s_of_ascii_string http_version) == 9 /\
+      S.index (Lit.u8s_of_ascii_string get_method) 0 == 71uy /\
+      S.index (Lit.u8s_of_ascii_string head_method) 0 == 72uy /\
+      S.index (Lit.u8s_of_ascii_string http_version) 0 == 32uy /\
+      (forall (i:nat{i < S.length (Lit.u8s_of_ascii_string get_method)}).
+        S.index (Lit.u8s_of_ascii_string get_method) i <> 13uy) /\
+      (forall (i:nat{i < S.length (Lit.u8s_of_ascii_string head_method)}).
+        S.index (Lit.u8s_of_ascii_string head_method) i <> 13uy) /\
+      (forall (i:nat{i < S.length (Lit.u8s_of_ascii_string http_version)}).
+        S.index (Lit.u8s_of_ascii_string http_version) i <> 13uy))
+  = assert_norm (literal_bytes get_method == [71uy; 69uy; 84uy; 32uy]);
+    assert_norm (literal_bytes head_method == [72uy; 69uy; 65uy; 68uy; 32uy]);
+    assert_norm (literal_bytes http_version == [32uy; 72uy; 84uy; 84uy; 80uy; 47uy; 49uy; 46uy; 49uy]);
+    literal_byte get_method 0;
+    literal_byte head_method 0;
+    literal_byte http_version 0;
+    assert_norm (List.Tot.for_all (fun c -> c <> 13uy) (literal_bytes get_method));
+    literal_excludes_cr get_method;
+    assert_norm (List.Tot.for_all (fun c -> c <> 13uy) (literal_bytes head_method));
+    literal_excludes_cr head_method;
+    assert_norm (List.Tot.for_all (fun c -> c <> 13uy) (literal_bytes http_version));
+    literal_excludes_cr http_version
+
+noextract let request_line_excludes_cr (s:S.seq U8.t) (meth:U32.t) (off len:nat)
+  : Lemma (requires request_line s meth off len)
+    (ensures forall (i:nat{i < off + len + 9}). S.index s i <> 13uy)
+  = request_line_literals ();
+    assert_norm (~(is_vis 13uy));
+    let exclude (i:nat{i < off + len + 9}) : Lemma (S.index s i <> 13uy)
+      = if i < off then begin
+          if meth = 0ul then begin
+            assert (off == 4);
+            assert (S.index s i == S.index (Lit.u8s_of_ascii_string get_method) i)
+          end else begin
+            assert (off == 5);
+            assert (S.index s i == S.index (Lit.u8s_of_ascii_string head_method) i)
+          end
+        end else if i < off + len then assert (is_vis (S.index s i))
+        else assert (S.index s i == S.index (Lit.u8s_of_ascii_string http_version) (i - (off + len))) in
+    FStar.Classical.forall_intro exclude
+
+noextract let field_step (s:S.seq U8.t) (lo:nat) (hi:nat{lo <= hi /\ hi <= S.length s})
+  (fuel:pos) (hosts:nat) (before after:U32.t)
+  (e:nat{lo <= e /\ e + 2 <= hi}) (n:nat{n <= hosts}) (next:U32.t) : prop =
+  valid_field s lo e n before next /\ crlf_at s e /\
+  header_fields s (e + 2) hi (fuel - 1) (hosts - n) next after
+
+noextract let fields_have_non_cr_start (s:S.seq U8.t) (lo:nat) (hi:nat{lo < hi /\ hi <= S.length s})
+  (fuel:nat) (hosts:nat) (before after:U32.t)
+  : Lemma (requires header_fields s lo hi fuel hosts before after)
+    (ensures S.index s lo <> 13uy)
+  = assert (0 < fuel);
+    let prove (e:nat{lo <= e /\ e + 2 <= hi}) (n:nat{n <= hosts}) (next:U32.t)
+      : Lemma (field_step s lo hi fuel hosts before after e n next ==> S.index s lo <> 13uy)
+      = let from_field () : Lemma (requires valid_field s lo e n before next)
+          (ensures S.index s lo <> 13uy)
+          = assert (lo < e);
+            field_excludes_cr s lo e n before next in
+        FStar.Classical.move_requires from_field () in
+    FStar.Classical.forall_intro_3 prove
+
+noextract let rec no_early_head_terminator_in_fields (s:S.seq U8.t) (lo:nat)
+  (hi:nat{lo <= hi /\ hi + 2 <= S.length s}) (fuel:nat) (hosts:nat) (before after:U32.t)
+  (p:nat{lo <= p /\ p + 2 < hi})
+  : Lemma (requires header_fields s lo hi fuel hosts before after)
+    (ensures ~(head_terminator s p))
+    (decreases fuel)
+  = assert (0 < fuel);
+    let goal = ~(head_terminator s p) in
+    let witness (e:nat{lo <= e /\ e + 2 <= hi}) (n:nat{n <= hosts}) (next:U32.t) =
+      valid_field s lo e n before next /\ crlf_at s e /\
+      header_fields s (e + 2) hi (fuel - 1) (hosts - n) next after in
+    FStar.Classical.exists_elim goal #(e:nat{lo <= e /\ e + 2 <= hi})
+      #(fun e -> exists (n:nat{n <= hosts}) (next:U32.t). witness e n next) () (fun e ->
+        FStar.Classical.exists_elim goal #(n:nat{n <= hosts}) #(fun n -> exists (next:U32.t). witness e n next) () (fun n ->
+          FStar.Classical.exists_elim goal #U32.t #(witness e n) () (fun next ->
+            if p < e then field_excludes_cr s lo e n before next
+            else if p = e then fields_have_non_cr_start s (e + 2) hi (fuel - 1) (hosts - n) next after
+            else if p = e + 1 then assert (S.index s p == 10uy)
+            else no_early_head_terminator_in_fields s (e + 2) hi (fuel - 1) (hosts - n) next after p)))
+
+noextract let rec fields_end_in_crlf (s:S.seq U8.t) (lo:nat) (hi:nat{lo + 2 <= hi /\ hi <= S.length s})
+  (fuel:nat) (hosts:nat) (before after:U32.t)
+  : Lemma (requires header_fields s lo hi fuel hosts before after)
+    (ensures crlf_at s (hi - 2))
+    (decreases fuel)
+  = assert (0 < fuel);
+    let goal = crlf_at s (hi - 2) in
+    let witness (e:nat{lo <= e /\ e + 2 <= hi}) (n:nat{n <= hosts}) (next:U32.t) =
+      valid_field s lo e n before next /\ crlf_at s e /\
+      header_fields s (e + 2) hi (fuel - 1) (hosts - n) next after in
+    FStar.Classical.exists_elim goal #(e:nat{lo <= e /\ e + 2 <= hi})
+      #(fun e -> exists (n:nat{n <= hosts}) (next:U32.t). witness e n next) () (fun e ->
+        FStar.Classical.exists_elim goal #(n:nat{n <= hosts}) #(fun n -> exists (next:U32.t). witness e n next) () (fun n ->
+          FStar.Classical.exists_elim goal #U32.t #(witness e n) () (fun next ->
+            if e + 2 < hi then begin
+              assert (e + 4 <= hi);
+              fields_end_in_crlf s (e + 2) hi (fuel - 1) (hosts - n) next after
+            end)))
+
+noextract let grammar_has_first_complete_head (s:S.seq U8.t) (meth:U32.t) (off len:nat)
+  (consumed:nat{consumed <= S.length s}) (close:U32.t)
+  : Lemma (requires request_line s meth off len /\ header_section s (off + len + 9) consumed close)
+    (ensures first_complete_head s consumed)
+  = let e = off + len + 9 in
+    let hi = consumed - 2 in
+    reveal_opaque (`%header_section) (header_section s e consumed close);
+    request_line_excludes_cr s meth off len;
+    assert (e + 2 < hi);
+    let earlier (p:nat{p < consumed - 4 /\ p + 4 <= S.length s})
+      : Lemma (~(head_terminator s p))
+      = if p < e then ()
+        else if p = e then fields_have_non_cr_start s (e + 2) hi 100 1 0ul close
+        else if p = e + 1 then assert (S.index s p == 10uy)
+        else no_early_head_terminator_in_fields s (e + 2) hi 100 1 0ul close p in
+    FStar.Classical.forall_intro earlier;
+    fields_end_in_crlf s (e + 2) hi 100 1 0ul close
+#pop-options
+
 val parse : req:ibuf -> n:U32.t{B.length req = U32.v n /\ U32.v n <= 8192} -> res:resbuf
   -> Stack unit
      (requires fun h -> B.live h req /\ B.live h res /\ B.disjoint req res)
