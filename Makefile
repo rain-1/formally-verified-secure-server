@@ -62,7 +62,8 @@ FST_PROOFS := src/Site.Traversal.fst src/Site.Snapshot.fst src/Site.Replay.fst s
   src/Tls.HandshakeReceiveEpoch.fst src/Tls.ApplicationReceiveEpoch.fst src/Tls.ResponseEpoch.fst src/Tls.PollEpoch.fst \
   src/Tls.ActionEpoch.fst src/Tls.PollTable.fst src/Tls.PollTranscript.fst src/Tls.PeerHandshake.fst src/Tls.PinnedPeer.fst \
   src/Tls.SecurityTrace.fst src/Tls.SecurityProjection.fst src/Tls.SecurityBudget.fst src/Tls.SecuritySchedule.fst \
-  src/Tls.ServerLoop.fst src/Tls.ServerBatch.fst src/Tls.ServerReplay.fst
+  src/Tls.ServerLoop.fst src/Tls.ServerBatch.fst src/Tls.ServerReplay.fst \
+  test/Tls.FiniteHttpReceipt.fst
 CC ?= gcc
 OBJDUMP ?= objdump
 READELF ?= readelf

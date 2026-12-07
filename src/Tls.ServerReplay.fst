@@ -211,26 +211,84 @@ noextract let check_http_at (input:list server_callback) (captures:Batch.capture
   | Some entry -> if http_capture_matches input captures.captured_site entry then Some entry else None
   | None -> None
 
+private noextract let capture_matches (input:list server_callback) (site:Http.http_site)
+    (entry:Batch.positioned_capture) : GTot bool =
+  match entry.call with
+  | Batch.CapturedSeal _ | Batch.CapturedClose _ -> output_capture_matches input entry
+  | Batch.CapturedHttp _ -> http_capture_matches input site entry
+  | Batch.CapturedReceive call ->
+      (match guarded_operation_at input entry.callback_position with
+       | Some (guard, Operation.ReceiveReport sample) ->
+           receive_guard_matches sample.Operation.input_phase guard sample call
+       | _ -> false)
+
 private noextract let observers_for_stream (aes:bool) (input:list server_callback) (captures:Batch.captured_calls)
   : GTot (native:Batch.positioned_native_observers aes{native.site == captures.captured_site}) =
   let checked : Batch.captured_calls = {
     Batch.captured_site = captures.captured_site;
     capture_at = (fun position ->
       match captures.capture_at position with
-      | Some entry ->
-          (match entry.call with
-           | Batch.CapturedSeal _ | Batch.CapturedClose _ ->
-               if output_capture_matches input entry then Some entry else None
-           | Batch.CapturedHttp _ ->
-               if http_capture_matches input captures.captured_site entry then Some entry else None
-           | Batch.CapturedReceive call ->
-               (match guarded_operation_at input position with
-                | Some (guard, Operation.ReceiveReport sample) ->
-                    if receive_guard_matches sample.Operation.input_phase guard sample call then Some entry else None
-                | _ -> None))
+      | Some entry -> if capture_matches input captures.captured_site entry then Some entry else None
       | None -> None);
   } in
   Batch.observers_from_captures aes checked
+
+noextract noeq type capture_trace = {
+  trace_site: Http.http_site;
+  receipts: list Batch.positioned_capture;
+}
+
+let reports_native_call (row:server_callback) : Tot bool =
+  match row with
+  | Socket (Batch.WakeCallback wake) ->
+      (match wake.observation with
+       | Batch.OperationReport (Operation.ReceiveReport sample) -> Some? sample.native_input
+       | Batch.OperationReport (Operation.ParseReport sample) -> Some? sample.native_http
+       | Batch.OperationReport (Operation.SealReport sample) -> Some? sample.seal_word
+       | Batch.OperationReport (Operation.RetirementReport sample) ->
+           (match sample.close_report with | Some close -> Some? close.close_word | None -> false)
+       | _ -> false)
+  | _ -> false
+
+let rec receipt_positions (input:list server_callback) (start:nat) : Tot (list nat) (decreases input) =
+  match input with
+  | [] -> []
+  | row :: rest ->
+      let later = receipt_positions rest (start + 1) in
+      if reports_native_call row then start :: later else later
+
+private noextract let rec all_receipts_match (input:list server_callback) (site:Http.http_site)
+    (receipts:list Batch.positioned_capture)
+  : GTot (matched:bool{matched ==> (forall (entry:Batch.positioned_capture).
+      List.memP entry receipts ==> capture_matches input site entry)}) (decreases receipts) =
+  match receipts with
+  | [] -> true
+  | entry :: rest -> capture_matches input site entry && all_receipts_match input site rest
+
+(* Check the whole finite ledger before replay. A fallback close belongs
+   to its receive receipt at the same operation row. *)
+noextract let check_capture_trace (input:list server_callback) (trace:capture_trace)
+  : GTot (matched:bool{matched ==>
+      List.map (fun (entry:Batch.positioned_capture) -> entry.callback_position) trace.receipts == receipt_positions input 0 /\
+      (forall (entry:Batch.positioned_capture). List.memP entry trace.receipts ==>
+        capture_matches input trace.trace_site entry)}) =
+  List.map (fun (entry:Batch.positioned_capture) -> entry.callback_position) trace.receipts = receipt_positions input 0 &&
+  all_receipts_match input trace.trace_site trace.receipts
+
+private noextract let rec lookup_receipt (receipts:list Batch.positioned_capture) (position:nat)
+  : GTot (found:option (entry:Batch.positioned_capture{entry.callback_position == position}){
+      match found with
+      | Some entry -> List.memP entry receipts
+      | None -> forall (entry:Batch.positioned_capture).
+          List.memP entry receipts ==> entry.callback_position <> position}) (decreases receipts) =
+  match receipts with
+  | [] -> None
+  | entry :: rest ->
+      if entry.callback_position = position then Some entry else lookup_receipt rest position
+
+noextract let index_captures (trace:capture_trace)
+  : GTot (indexed:Batch.captured_calls{indexed.captured_site == trace.trace_site}) =
+  {Batch.captured_site = trace.trace_site; capture_at = (fun position -> lookup_receipt trace.receipts position)}
 
 noeq type callback_prefix (#a:Type0) (wrap:a -> server_callback) (input:list server_callback) = {
   rows: list a;
@@ -527,13 +585,15 @@ noextract let check_run (aes:bool) (input:list server_callback) (captures:Batch.
 
 (* Only the checked enumeration is erased before flat replay. Its row
    offsets are then the indices used to select native receipts. *)
-noextract let check_positioned_run (aes:bool) (input:list positioned_callback) (captures:Batch.captured_calls)
-  : GTot (checked:option (run:completed_run aes captures.captured_site (flat_callbacks input){
-      positions_match input 0 /\ starts_with_site aes captures.captured_site (flat_callbacks input)}){
-      Some? checked <==> positions_match input 0 /\
-        Some? (check_run aes (flat_callbacks input) captures)}) =
-  if positions_match input 0 then
-    match check_run aes (flat_callbacks input) captures with
+noextract let check_positioned_run (aes:bool) (input:list positioned_callback) (trace:capture_trace)
+  : GTot (checked:option (run:completed_run aes trace.trace_site (flat_callbacks input){
+      positions_match input 0 /\ check_capture_trace (flat_callbacks input) trace /\
+      starts_with_site aes trace.trace_site (flat_callbacks input)}){
+      Some? checked <==> positions_match input 0 /\ check_capture_trace (flat_callbacks input) trace /\
+        Some? (check_run aes (flat_callbacks input) (index_captures trace))}) =
+  let flat = flat_callbacks input in
+  if positions_match input 0 && check_capture_trace flat trace then
+    match check_run aes flat (index_captures trace) with
     | None -> None
     | Some run -> Some run
   else None
@@ -562,13 +622,14 @@ noextract let check_run_from_directory (aes:bool) (startup:list Directory.observ
        | Some server -> Some {loaded; server})
 
 noextract let check_positioned_run_from_directory (aes:bool) (startup:list Directory.observation)
-    (input:list positioned_callback) (captures:Batch.captured_calls)
-  : GTot (checked:option (run:run_from_directory aes captures.captured_site startup
-      (flat_callbacks input){positions_match input 0}){
-      Some? checked <==> positions_match input 0 /\
-        Some? (check_run_from_directory aes startup (flat_callbacks input) captures)}) =
-  if positions_match input 0 then
-    match check_run_from_directory aes startup (flat_callbacks input) captures with
+    (input:list positioned_callback) (trace:capture_trace)
+  : GTot (checked:option (run:run_from_directory aes trace.trace_site startup (flat_callbacks input){
+      positions_match input 0 /\ check_capture_trace (flat_callbacks input) trace}){
+      Some? checked <==> positions_match input 0 /\ check_capture_trace (flat_callbacks input) trace /\
+        Some? (check_run_from_directory aes startup (flat_callbacks input) (index_captures trace))}) =
+  let flat = flat_callbacks input in
+  if positions_match input 0 && check_capture_trace flat trace then
+    match check_run_from_directory aes startup flat (index_captures trace) with
     | None -> None
     | Some run -> Some run
   else None
