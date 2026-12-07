@@ -575,7 +575,7 @@ noextract let observers_from_captures (aes:bool) (captures:captured_calls)
       { receive = (fun _ live sample ->
           match captured with
           | Some (CapturedReceive call) ->
-              if sample.input_phase <> 0 || Operation.phase0_callback_matches live.wire live.request sample call
+              if sample.input_phase = live.native_phase && Operation.receive_callback_matches live.wire live.request sample call
               then Native.classical_receive call
               else None
           | _ -> None);

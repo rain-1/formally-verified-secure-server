@@ -999,9 +999,9 @@ noextract let native_receive_for_callback (aes:bool) (#now:nat)
     Some (| (| decoded.destination, decoded.transition |), final, transferred |)
   ) else None
 
-(* Both phase-0 entry points report these spans through the same Rust
-   callback. The hybrid entry point has no native application buffer. *)
-noextract let phase0_callback_matches (wire request:Seq.seq U8.t)
+(* Bind the Rust report to the input call and, when needed, its fallback
+   close. Application bytes come from the native input call's output span. *)
+noextract let receive_callback_matches (wire request:Seq.seq U8.t)
     (sample:receive_callback) (captured:Abi.receive_call)
   : GTot (matches:bool{matches ==>
       (match sample.native_input with
@@ -1013,35 +1013,49 @@ noextract let phase0_callback_matches (wire request:Seq.seq U8.t)
       let input = captured.input in
       let actual_wire = B.as_seq input.before input.wire in
       let closed = Abi.receive_after captured in
+      let phase = U8.v (State.phase_at input.before input.state) in
+      let next_phase = U8.v (State.phase_at closed input.state) in
       let consumed = U32.v (B.get input.after input.result 0) in
-      let emitted =
+      let delivered = U32.v (B.get input.after input.result 2) in
+      let (emitted, close_failed) =
         match Abi.close_word captured with
-        | None -> U32.v (B.get input.after input.result 1)
-        | Some word -> U32.v word in
-      let capacity_matches =
+        | None -> (U32.v (B.get input.after input.result 1), false)
+        | Some word ->
+            if Poll.valid_close_word (next_phase = 0) word then (U32.v word, false) else (0, true) in
+      let application =
         match input.mode with
-        | Abi.Records app -> words.application_capacity = B.length app
-        | Abi.HybridHello -> true in
+        | Abi.Records app ->
+            if words.application_capacity = B.length app && delivered <= B.length app
+            then Some (Seq.slice (B.as_seq input.after app) 0 delivered) else None
+        | Abi.HybridHello -> if phase = 0 && delivered = 0 then Some Seq.empty else None in
       if Seq.length actual_wire = 0 || consumed > Seq.length actual_wire || emitted > B.length input.output then false
       else
-        match decode_native_counts words with
-        | None -> false
-        | Some counts ->
+        match decode_native_counts words, application with
+        | Some counts, Some appended ->
             let terminal = counts.disposition <> ContinueRecord in
-            let outcome = if consumed = 0 then IncompleteReceive else Received counts emitted in
-            State.phase_at input.before input.state = 0uy && sample.input_phase = 0 &&
-            sample.next_phase = U8.v (State.phase_at closed input.state) &&
+            let outcome = if consumed = 0 then IncompleteReceive
+              else if close_failed then ReceiveFailed (Some counts) else Received counts emitted in
+            phase <= 2 && sample.input_phase = phase && sample.next_phase = next_phase &&
             sample.input_suite = Prefix.native_cipher_suite input.before input.state &&
             sample.next_suite = Prefix.native_cipher_suite closed input.state &&
-            sample.initial_gate && sample.next_gate = not terminal && sample.close_queued = terminal &&
-            capacity_matches && words.application_capacity + Seq.length request = 8192 &&
+            sample.initial_gate && sample.next_gate = not terminal && sample.close_queued = (terminal && not close_failed) &&
+            words.application_capacity + Seq.length request = 8192 &&
             words = Native.input_call_report_at (Native.input_kind_of_mode input.mode) input.after input.result
                       (B.length input.wire) words.application_capacity &&
-            words.delivered_word = 0ul && sample.received = outcome &&
+            (phase = 2 || delivered = 0) && sample.received = outcome &&
             sample.fallback_close_word = Abi.close_word captured && fallback_close_agrees sample &&
             Seq.eq wire actual_wire && Seq.eq sample.wire_after (Seq.slice actual_wire consumed (Seq.length actual_wire)) &&
-            Seq.eq sample.request_after request && Seq.length sample.appended = 0 &&
+            Seq.eq sample.appended appended && Seq.eq sample.request_after (Seq.append request appended) &&
             Seq.eq sample.queued_output (Seq.slice (B.as_seq closed input.output) 0 emitted)
+        | _, _ -> false
+
+noextract let phase0_callback_matches (wire request:Seq.seq U8.t)
+    (sample:receive_callback) (captured:Abi.receive_call)
+  : GTot (matches:bool{matches ==>
+      (match sample.native_input with
+       | None -> False
+       | Some call -> call.kind == Native.input_kind_of_mode captured.input.mode)}) =
+  sample.input_phase = 0 && receive_callback_matches wire request sample captured
 
 noextract type observe_receive_call =
   State.state_bytes -> Snapshot.iteration -> receive_callback -> GTot (option Native.measured_receive_call)

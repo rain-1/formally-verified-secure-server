@@ -27,39 +27,46 @@ noeq type server_callback =
   | Shutdown : success:bool -> time:U128.t -> server_callback
   | Dropped of Loop.shutdown_callback
 
-private noextract let phase0_capture_matches (preceding current:Batch.wake_callback Batch.wake_report)
+private noextract let receive_capture_matches (phase:nat) (preceding current:Batch.wake_callback Batch.wake_report)
     (entry:Batch.positioned_capture) : GTot bool =
   match preceding.observation, current.observation, entry.call with
   | Batch.GuardReport guard, Batch.OperationReport (Operation.ReceiveReport sample), Batch.CapturedReceive call ->
       (match guard.tls.wire_span, guard.tls.request_span with
        | Some wire, Some request ->
            preceding.token = current.token && preceding.raw_mask = current.raw_mask &&
-           guard.selected_action = Driver.ReceiveTls && guard.has_tls && guard.tls.phase = 0 &&
+           guard.selected_action = Driver.ReceiveTls && guard.has_tls &&
+           guard.tls.phase = phase && sample.input_phase = phase &&
            guard.tls.receiving && guard.tls.negotiated_suite = sample.input_suite &&
            Seq.length guard.tls.transmit = 0 && not guard.tls.close_queued &&
-           Operation.phase0_callback_matches wire request sample call
+           Operation.receive_callback_matches wire request sample call
        | _, _ -> false)
   | _, _, _ -> false
 
-noextract noeq type matched_phase0_receive (input:list server_callback) (captures:Batch.captured_calls) (position:pos) = {
+noextract noeq type matched_receive (phase:nat) (input:list server_callback) (captures:Batch.captured_calls) (position:pos) = {
   preceding: row:Batch.wake_callback Batch.wake_report{
     List.nth input (position - 1) == Some (Socket (Batch.WakeCallback row))};
   operation: row:Batch.wake_callback Batch.wake_report{
     List.nth input position == Some (Socket (Batch.WakeCallback row))};
   receipt: entry:(capture:Batch.positioned_capture{capture.callback_position == position}){
-    captures.capture_at position == Some entry /\ phase0_capture_matches preceding operation entry};
+    captures.capture_at position == Some entry /\ receive_capture_matches phase preceding operation entry};
 }
 
-(* Both phase-0 entry points bind to an operation at the same position
-   in the full stream, with its preceding guard supplying the offered spans. *)
-noextract let check_phase0_receive_at (input:list server_callback) (captures:Batch.captured_calls)
-    (position:pos) : GTot (option (matched_phase0_receive input captures position)) =
+(* The matched operation and its guard belong to the same socket wake. *)
+noextract let check_receive_at (phase:nat) (input:list server_callback) (captures:Batch.captured_calls)
+    (position:pos) : GTot (option (matched_receive phase input captures position)) =
   match List.nth input (position - 1), List.nth input position, captures.capture_at position with
   | Some (Socket (Batch.WakeCallback preceding)), Some (Socket (Batch.WakeCallback operation)), Some receipt ->
-      if phase0_capture_matches preceding operation receipt
+      if receive_capture_matches phase preceding operation receipt
       then Some {preceding; operation; receipt}
       else None
   | _, _, _ -> None
+
+noextract type matched_phase0_receive (input:list server_callback) (captures:Batch.captured_calls) (position:pos) =
+  matched_receive 0 input captures position
+
+noextract let check_phase0_receive_at (input:list server_callback) (captures:Batch.captured_calls)
+    (position:pos) : GTot (option (matched_phase0_receive input captures position)) =
+  check_receive_at 0 input captures position
 
 noeq type callback_prefix (#a:Type0) (wrap:a -> server_callback) (input:list server_callback) = {
   rows: list a;
