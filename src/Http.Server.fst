@@ -1208,6 +1208,37 @@ let frame_response (h0 h1:HS.mem) (req out:ibuf) (ent:B.buffer U32.t) (res:res10
   FStar.Classical.forall_intro route_frame;
   FStar.Classical.forall_intro error_frame
 
+noextract let public_reply_report (h:HS.mem) (req out blob:ibuf)
+    (ent:B.buffer U32.t) (res:res10) : prop =
+  response h req out ent res /\ B.get h res 0 == 1ul /\
+  U32.v (B.get h res 1) <= B.length req /\ U32.v (B.get h res 2) <= 512 /\
+  U32.v (B.get h res 3) + U32.v (B.get h res 4) <= B.length blob
+
+noextract noeq type measured_http_call = {
+  memory: HS.mem;
+  request: req:ibuf{B.live memory req};
+  request_size: n:U32.t{U32.v n == B.length request /\ U32.v n <= 8192};
+  table: table:B.buffer U32.t{B.live memory table};
+  table_count: n:U32.t{B.length table == 4 * U32.v n};
+  site_blob: blob:ibuf{B.live memory blob};
+  blob_size: size:U32.t{U32.v size == B.length site_blob};
+  header: out:ibuf{B.live memory out /\ B.length out == 4096};
+  result: res:res10{B.live memory res /\
+    routed memory request request_size table table_count site_blob blob_size res /\
+    response memory request header table res /\
+    (B.get memory res 0 == 1ul ==> public_reply_report memory request header site_blob table res)};
+}
+
+(* The receipt identifies the buffers actually supplied at the native ABI. *)
+noextract let captures_http (call:measured_http_call) (before after:HS.mem)
+    (req:ibuf) (n:U32.t) (ent:B.buffer U32.t) (count:U32.t)
+    (blob:ibuf) (blen:U32.t) (out:ibuf) (res:res10) : prop =
+  call.memory == after /\ call.request == req /\ call.request_size == n /\
+  call.table == ent /\ call.table_count == count /\ call.site_blob == blob /\ call.blob_size == blen /\
+  call.header == out /\ call.result == res /\
+  B.as_seq after req == B.as_seq before req /\ B.as_seq after ent == B.as_seq before ent /\
+  B.as_seq after blob == B.as_seq before blob
+
 val handle :
      req:ibuf -> n:U32.t{B.length req = U32.v n /\ U32.v n <= 8192}
   -> ent:B.buffer U32.t -> count:U32.t{B.length ent = 4 * U32.v count}
@@ -1223,13 +1254,30 @@ val handle :
            U32.v (B.get h1 res 1) <= U32.v n /\
            U32.v (B.get h1 res 3) + U32.v (B.get h1 res 4) <= U32.v blen) /\
         routed h1 req n ent count blob blen res /\
-        response h1 req out ent res)
+        response h1 req out ent res /\
+        (exists (call:measured_http_call). captures_http call h0 h1 req n ent count blob blen out res))
+#push-options "--split_queries always"
 let handle req n ent count blob blen out res =
+  let before = get () in
   push_frame ();
   let key = B.alloca 0uy 1040ul in
   let klb = B.alloca 0ul 1ul in
   handle_inner req n ent count blob blen out res key klb;
   let before_pop = get () in
   pop_frame ();
-  let after_pop = get () in
-  frame_response before_pop after_pop req out ent res
+  let after = get () in
+  frame_response before_pop after req out ent res;
+  let capture () : Lemma
+      (exists (call:measured_http_call). captures_http call before after req n ent count blob blen out res) =
+    let changed = B.loc_union (B.loc_buffer res) (B.loc_buffer out) in
+    B.modifies_buffer_elim req changed before after;
+    B.modifies_buffer_elim ent changed before after;
+    B.modifies_buffer_elim blob changed before after;
+    let call : measured_http_call = {
+      memory = after; request = req; request_size = n; table = ent; table_count = count;
+      site_blob = blob; blob_size = blen; header = out; result = res;
+    } in
+    FStar.Classical.exists_intro
+      (fun call -> captures_http call before after req n ent count blob blen out res) call in
+  capture ()
+#pop-options

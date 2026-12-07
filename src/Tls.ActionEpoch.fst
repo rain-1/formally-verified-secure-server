@@ -475,6 +475,18 @@ noextract let matches_http_call (sample:parse_callback) (call:Http.measured_http
   sample.native_http == Some (Http.http_result_report call) /\
   sample.selected_spans == Http.http_selected_spans call
 
+noextract let check_http_receipt (sample:parse_callback) (call:Http.measured_http_call)
+  : GTot (matched:bool{matched ==> matches_http_call sample call}) =
+  match sample.input_span with
+  | None -> false
+  | Some input ->
+      let offered = Http.http_offered_request call in
+      if Seq.eq input offered && sample.native_http = Some (Http.http_result_report call) &&
+         sample.selected_spans = Http.http_selected_spans call then (
+        Seq.lemma_eq_elim input offered;
+        true
+      ) else false
+
 noextract noeq type http_parse_evidence (sample:parse_callback) =
   | MeasuredHttp : call:Http.measured_http_call{matches_http_call sample call} -> http_parse_evidence sample
   | RejectedHttp : checked:unit{ParserError? sample.parse_status \/ FullIncompleteHead? sample.parse_status} ->
@@ -497,10 +509,7 @@ private noextract let check_http_call (observe:observe_http_call) (sample:parse_
        | Some input ->
            (match observe.measure input with
             | None -> None
-            | Some call ->
-                if sample.native_http = Some (Http.http_result_report call) &&
-                   sample.selected_spans = Http.http_selected_spans call then Some (MeasuredHttp call)
-                else None))
+            | Some call -> if check_http_receipt sample call then Some (MeasuredHttp call) else None))
 
 private let parsed_selection_matches (sample:parse_callback) (result:Poll.http_parse_result) : prop =
   match sample.parse_status, sample.selected_spans, result with
@@ -850,7 +859,7 @@ private noextract let check_queued_write (before:Reactor.state) (at:nat) (live:S
         ) else false
   ) else false
 
-private noextract let check_parsed_request (live:Snapshot.iteration) (sample:parse_callback)
+noextract let check_parsed_request (live:Snapshot.iteration) (sample:parse_callback)
   : Tot (valid:bool{valid ==> parse_callback_agrees live sample}) =
   match parse_from_callback sample with
   | None -> false

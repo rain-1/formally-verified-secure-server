@@ -151,9 +151,7 @@ private let response_head_is_nonempty (h:HS.mem) (request header:ibuf)
 
 noextract let public_reply_report (h:HS.mem) (request header blob:ibuf)
     (entries:B.buffer U32.t) (res:HTTP.res10) : prop =
-  HTTP.response h request header entries res /\ B.get h res 0 == 1ul /\
-  U32.v (B.get h res 1) <= B.length request /\ U32.v (B.get h res 2) <= 512 /\
-  U32.v (B.get h res 3) + U32.v (B.get h res 4) <= B.length blob
+  HTTP.public_reply_report h request header blob entries res
 
 noextract let reported_header (h:HS.mem) (header:ibuf{B.length header == 4096})
     (res:HTTP.res10{U32.v (B.get h res 2) <= 512})
@@ -182,85 +180,28 @@ type http_site = {
   blob: Spec.bytes;
 }
 
-noextract noeq type measured_http_call = {
-  memory: HS.mem;
-  request: req:ibuf{B.live memory req};
-  request_size: n:U32.t{U32.v n == B.length request /\ U32.v n <= 8192};
-  table: table:B.buffer U32.t{B.live memory table};
-  table_count: n:U32.t{B.length table == 4 * U32.v n};
-  site_blob: blob:ibuf{B.live memory blob};
-  blob_size: size:U32.t{U32.v size == B.length site_blob};
-  header: out:ibuf{B.live memory out /\ B.length out == 4096};
-  result: res:HTTP.res10{B.live memory res /\
-    HTTP.routed memory request request_size table table_count site_blob blob_size res /\
-    HTTP.response memory request header table res /\
-    (B.get memory res 0 == 1ul ==> public_reply_report memory request header site_blob table res)};
-}
+noextract type measured_http_call = HTTP.measured_http_call
 
 noextract let http_result_report (call:measured_http_call) : GTot http_call_report = {
-  request_length = call.request_size;
-  entry_count = call.table_count;
-  blob_length = call.blob_size;
-  result_words = B.as_seq call.memory call.result;
+  request_length = call.HTTP.request_size;
+  entry_count = call.HTTP.table_count;
+  blob_length = call.HTTP.blob_size;
+  result_words = B.as_seq call.HTTP.memory call.HTTP.result;
 }
 
 noextract let http_offered_request (call:measured_http_call) : GTot Spec.bytes =
-  B.as_seq call.memory call.request
+  B.as_seq call.HTTP.memory call.HTTP.request
 
 noextract let http_call_site (call:measured_http_call) : GTot http_site = {
-  entries = B.as_seq call.memory call.table;
-  blob = B.as_seq call.memory call.site_blob;
+  entries = B.as_seq call.HTTP.memory call.HTTP.table;
+  blob = B.as_seq call.HTTP.memory call.HTTP.site_blob;
 }
 
 noextract let http_selected_spans (call:measured_http_call) : GTot (option (Spec.bytes & Spec.bytes)) =
-  if B.get call.memory call.result 0 = 1ul then
-    Some (reported_header call.memory call.header call.result,
-          reported_body call.memory call.site_blob call.result)
+  if B.get call.HTTP.memory call.HTTP.result 0 = 1ul then
+    Some (reported_header call.HTTP.memory call.HTTP.header call.HTTP.result,
+          reported_body call.HTTP.memory call.HTTP.site_blob call.HTTP.result)
   else None
-
-(* The public call produces the witness over its result buffer and the
-   same request and site buffers supplied to the handler. *)
-noextract
-val handle_with_http_witness :
-     request:ibuf -> size:U32.t{B.length request == U32.v size /\ U32.v size <= 8192}
-  -> entries:B.buffer U32.t -> count:U32.t{B.length entries == 4 * U32.v count}
-  -> blob:ibuf -> blob_size:U32.t{B.length blob == U32.v blob_size}
-  -> header:ibuf{B.length header == 4096} -> result:HTTP.res10
-  -> Stack unit
-     (requires fun h ->
-       B.live h request /\ B.live h entries /\ B.live h blob /\ B.live h header /\ B.live h result /\
-       B.disjoint request result /\ B.disjoint header result /\ B.disjoint header request /\
-       B.disjoint header blob /\ B.disjoint header entries /\ B.disjoint result entries /\ B.disjoint result blob)
-     (ensures fun before _ after ->
-       B.modifies (parse_writes header result) before after /\
-       (exists (call:measured_http_call). call.memory == after /\ call.request == request /\
-          call.table == entries /\ call.site_blob == blob /\ call.header == header /\ call.result == result /\
-          http_offered_request call == B.as_seq before request /\
-          http_call_site call == {entries = B.as_seq before entries; blob = B.as_seq before blob}))
-
-let handle_with_http_witness request size entries count blob blob_size header result =
-  let before = get () in
-  HTTP.handle request size entries count blob blob_size header result;
-  let after = get () in
-  let witness () : Lemma
-      (exists (call:measured_http_call). call.memory == after /\ call.request == request /\
-        call.table == entries /\ call.site_blob == blob /\ call.header == header /\ call.result == result /\
-        http_offered_request call == B.as_seq before request /\
-        http_call_site call == {entries = B.as_seq before entries; blob = B.as_seq before blob}) =
-    let writes = parse_writes header result in
-    B.modifies_buffer_elim request writes before after;
-    B.modifies_buffer_elim entries writes before after;
-    B.modifies_buffer_elim blob writes before after;
-    let measured : measured_http_call = {
-      memory = after; request; request_size = size; table = entries; table_count = count;
-      site_blob = blob; blob_size; header; result;
-    } in
-    FStar.Classical.exists_intro
-      (fun call -> call.memory == after /\ call.request == request /\ call.table == entries /\
-        call.site_blob == blob /\ call.header == header /\ call.result == result /\
-        http_offered_request call == B.as_seq before request /\
-        http_call_site call == {entries = B.as_seq before entries; blob = B.as_seq before blob}) measured in
-  witness ()
 
 (* The result words select the public HTTP header and body slice. Feed
    those exact bytes to the sequence-indexed reply and retirement proof. *)

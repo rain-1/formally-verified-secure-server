@@ -105,26 +105,32 @@ private noextract let close_capture_matches (live:Snapshot.iteration) (report:Po
        | _ -> false)
   | _, _ -> false
 
-private noextract let output_capture_matches (input:list server_callback) (entry:Batch.positioned_capture)
-  : GTot bool =
-  let position = entry.callback_position in
-  if position = 0 then false
+private let guarded_operation_at (input:list server_callback) (position:nat)
+  : Tot (option (Transcript.guard_sample & Operation.callback_report)) =
+  if position = 0 then None
   else
     match List.nth input (position - 1), List.nth input position with
     | Some (Socket (Batch.WakeCallback preceding)), Some (Socket (Batch.WakeCallback operation)) ->
-        preceding.token = operation.token && preceding.raw_mask = operation.raw_mask &&
-        (match preceding.observation, operation.observation with
-         | Batch.GuardReport raw, Batch.OperationReport report ->
-             (match Transcript.guard_from_callback raw with
-              | Some guard ->
-                  guard.Transcript.action = Driver.Respond &&
-                  (match report, entry.call with
-                   | Operation.SealReport seal, Batch.CapturedSeal call -> seal_capture_matches guard.Transcript.snapshot seal call
-                   | Operation.RetirementReport close, Batch.CapturedClose call -> close_capture_matches guard.Transcript.snapshot close call
-                   | _, _ -> false)
-              | None -> false)
-         | _, _ -> false)
-    | _, _ -> false
+        if preceding.token = operation.token && preceding.raw_mask = operation.raw_mask then
+          match preceding.observation, operation.observation with
+          | Batch.GuardReport raw, Batch.OperationReport report ->
+              (match Transcript.guard_from_callback raw with
+               | Some guard -> Some (guard, report)
+               | None -> None)
+          | _, _ -> None
+        else None
+    | _, _ -> None
+
+private noextract let output_capture_matches (input:list server_callback) (entry:Batch.positioned_capture)
+  : GTot bool =
+  match guarded_operation_at input entry.callback_position with
+  | Some (guard, report) ->
+      guard.Transcript.action = Driver.Respond &&
+      (match report, entry.call with
+       | Operation.SealReport seal, Batch.CapturedSeal call -> seal_capture_matches guard.Transcript.snapshot seal call
+       | Operation.RetirementReport close, Batch.CapturedClose call -> close_capture_matches guard.Transcript.snapshot close call
+       | _, _ -> false)
+  | None -> false
 
 noextract type matched_output (input:list server_callback) (captures:Batch.captured_calls) (position:nat) =
   entry:(capture:Batch.positioned_capture{capture.callback_position == position}){
@@ -137,6 +143,26 @@ noextract let check_output_at (input:list server_callback) (captures:Batch.captu
   | Some entry -> if output_capture_matches input entry then Some entry else None
   | None -> None
 
+private noextract let http_capture_matches (input:list server_callback) (site:Http.http_site)
+    (entry:Batch.positioned_capture) : GTot bool =
+  match guarded_operation_at input entry.callback_position, entry.call with
+  | Some (guard, Operation.ParseReport sample), Batch.CapturedHttp call ->
+      let live = guard.Transcript.snapshot in
+      guard.Transcript.action = Driver.ParseRequest && live.native_phase = 2 &&
+      Http.http_call_site call = site && Operation.check_parsed_request live sample &&
+      Operation.check_http_receipt sample call
+  | _, _ -> false
+
+noextract type matched_http (input:list server_callback) (captures:Batch.captured_calls) (position:nat) =
+  entry:(capture:Batch.positioned_capture{capture.callback_position == position}){
+    captures.capture_at position == Some entry /\ http_capture_matches input captures.captured_site entry}
+
+noextract let check_http_at (input:list server_callback) (captures:Batch.captured_calls) (position:nat)
+  : GTot (option (matched_http input captures position)) =
+  match captures.capture_at position with
+  | Some entry -> if http_capture_matches input captures.captured_site entry then Some entry else None
+  | None -> None
+
 private noextract let observers_for_stream (aes:bool) (input:list server_callback) (captures:Batch.captured_calls)
   : GTot (native:Batch.positioned_native_observers aes{native.site == captures.captured_site}) =
   let checked : Batch.captured_calls = {
@@ -147,7 +173,9 @@ private noextract let observers_for_stream (aes:bool) (input:list server_callbac
           (match entry.call with
            | Batch.CapturedSeal _ | Batch.CapturedClose _ ->
                if output_capture_matches input entry then Some entry else None
-           | Batch.CapturedReceive _ | Batch.CapturedHttp _ -> Some entry)
+           | Batch.CapturedHttp _ ->
+               if http_capture_matches input captures.captured_site entry then Some entry else None
+           | Batch.CapturedReceive _ -> Some entry)
       | None -> None);
   } in
   Batch.observers_from_captures aes checked
