@@ -80,8 +80,40 @@ let rec checked_callback_position (start:nat) (input:list positioned_callback{po
   | [] -> ()
   | _ :: rest -> if 0 < offset then checked_callback_position (start + 1) rest (offset - 1)
 
+type native_result =
+  | InputResult of Native.input_call_report & option U32.t
+  | HttpResult of Http.http_call_report
+  | SealResult of U32.t
+  | CloseResult of U32.t
+
+type native_observation = {
+  callback_position: option U128.t;
+  socket_token: U64.t;
+  readiness_mask: U32.t;
+  result: native_result;
+}
+
+private let native_result_of (event:Batch.wake_report) : Tot (option native_result) =
+  match event with
+  | Batch.OperationReport (Operation.ReceiveReport sample) ->
+      (match sample.native_input with
+       | Some words -> Some (InputResult (words, sample.fallback_close_word))
+       | None -> None)
+  | Batch.OperationReport (Operation.ParseReport sample) ->
+      (match sample.native_http with | Some words -> Some (HttpResult words) | None -> None)
+  | Batch.OperationReport (Operation.SealReport sample) ->
+      (match sample.seal_word with | Some word -> Some (SealResult word) | None -> None)
+  | Batch.OperationReport (Operation.RetirementReport sample) ->
+      (match sample.close_report with
+       | Some close -> (match close.close_word with | Some word -> Some (CloseResult word) | None -> None)
+       | None -> None)
+  | _ -> None
+
 private let decode_guarded_operation (preceding current:Batch.wake_callback Batch.wake_report)
-  : Tot (option (Transcript.guard_sample & Operation.callback_report)) =
+  : Tot (option (sample:(Transcript.guard_sample & Operation.callback_report){
+      current.observation == Batch.OperationReport (snd sample) /\
+      Batch.GuardReport? preceding.observation /\ preceding.token == current.token /\
+      preceding.raw_mask == current.raw_mask})) =
   if preceding.token = current.token && preceding.raw_mask = current.raw_mask then
     match preceding.observation, current.observation with
     | Batch.GuardReport raw, Batch.OperationReport report ->
@@ -92,7 +124,8 @@ private let decode_guarded_operation (preceding current:Batch.wake_callback Batc
   else None
 
 private noextract let receive_guard_matches (phase:nat) (guard:Transcript.guard_sample)
-    (sample:Operation.receive_callback) (call:Abi.receive_call) : GTot bool =
+    (sample:Operation.receive_callback) (call:Abi.receive_call)
+  : GTot (matched:bool{matched ==> Operation.receive_callback_matches guard.snapshot.wire guard.snapshot.request sample call}) =
   let live = guard.snapshot in
   let input = call.Abi.input in
   guard.action = Driver.ReceiveTls && live.native_phase = phase && sample.input_phase = phase &&
@@ -103,9 +136,12 @@ private noextract let receive_guard_matches (phase:nat) (guard:Transcript.guard_
 
 private noextract let receive_capture_matches (phase:nat) (preceding current:Batch.wake_callback Batch.wake_report)
     (entry:Batch.positioned_capture) : GTot bool =
-  match decode_guarded_operation preceding current, entry.call with
-  | Some (guard, Operation.ReceiveReport sample), Batch.CapturedReceive call -> receive_guard_matches phase guard sample call
-  | _, _ -> false
+  match decode_guarded_operation preceding current with
+  | Some (guard, Operation.ReceiveReport sample) ->
+      (match entry.call with
+       | Batch.CapturedReceive call -> receive_guard_matches phase guard sample call
+       | _ -> false)
+  | _ -> false
 
 noextract noeq type matched_receive (phase:nat) (input:list server_callback) (captures:Batch.captured_calls) (position:pos) = {
   preceding: row:Batch.wake_callback Batch.wake_report{
@@ -141,7 +177,7 @@ private noextract let output_state_matches (live:Snapshot.iteration) (before:HS.
   Seq.length live.queued = 0 && not live.closing
 
 private noextract let seal_capture_matches (live:Snapshot.iteration) (report:Poll.staged_response)
-    (call:Abi.seal_call) : GTot bool =
+    (call:Abi.seal_call) : GTot (matched:bool{matched ==> report.seal_word == Some call.seal_word}) =
   match report.plaintext with
   | None -> false
   | Some plain ->
@@ -151,7 +187,9 @@ private noextract let seal_capture_matches (live:Snapshot.iteration) (report:Pol
       Seq.eq report.output (Abi.seal_call_bytes call)
 
 private noextract let close_capture_matches (live:Snapshot.iteration) (report:Poll.retirement_callback)
-    (call:Abi.close_call) : GTot bool =
+    (call:Abi.close_call)
+  : GTot (matched:bool{matched ==> (match report.close_report with
+      | Some seen -> seen.close_word == Some call.close_word | None -> False)}) =
   match Poll.retirement_from_callback report, report.close_report with
   | Some retired, Some seen ->
       (match retired.Poll.retirement with
@@ -163,16 +201,38 @@ private noextract let close_capture_matches (live:Snapshot.iteration) (report:Po
   | _, _ -> false
 
 private let guarded_operation_at (input:list server_callback) (position:nat)
-  : Tot (option (Transcript.guard_sample & Operation.callback_report)) =
+  : Tot (option (sample:(Transcript.guard_sample & Operation.callback_report){
+      match List.nth input position with
+      | Some (Socket (Batch.WakeCallback row)) -> row.observation == Batch.OperationReport (snd sample)
+      | _ -> False})) =
   if position = 0 then None
   else
     match List.nth input (position - 1), List.nth input position with
     | Some (Socket (Batch.WakeCallback preceding)), Some (Socket (Batch.WakeCallback operation)) ->
-        decode_guarded_operation preceding operation
+        (match decode_guarded_operation preceding operation with
+         | Some sample -> Some sample
+         | None -> None)
     | _, _ -> None
 
+noextract let native_result_matches_capture (result:native_result) (call:Batch.captured_call) : prop =
+  match result, call with
+  | InputResult (words, fallback), Batch.CapturedReceive captured ->
+      words == Operation.receive_call_words captured words.application_capacity /\ fallback == Abi.close_word captured
+  | HttpResult words, Batch.CapturedHttp captured -> words == Http.http_result_report captured
+  | SealResult word, Batch.CapturedSeal captured -> word == captured.seal_word
+  | CloseResult word, Batch.CapturedClose captured -> word == captured.close_word
+  | _, _ -> False
+
+private noextract let capture_result_at (input:list server_callback) (entry:Batch.positioned_capture) : prop =
+  match List.nth input entry.callback_position with
+  | Some (Socket (Batch.WakeCallback row)) ->
+      (match native_result_of row.observation with
+       | Some result -> native_result_matches_capture result entry.call
+       | None -> False)
+  | _ -> False
+
 private noextract let output_capture_matches (input:list server_callback) (entry:Batch.positioned_capture)
-  : GTot bool =
+  : GTot (matched:bool{matched ==> capture_result_at input entry}) =
   match guarded_operation_at input entry.callback_position with
   | Some (guard, report) ->
       guard.Transcript.action = Driver.Respond &&
@@ -194,14 +254,17 @@ noextract let check_output_at (input:list server_callback) (captures:Batch.captu
   | None -> None
 
 private noextract let http_capture_matches (input:list server_callback) (site:Http.http_site)
-    (entry:Batch.positioned_capture) : GTot bool =
-  match guarded_operation_at input entry.callback_position, entry.call with
-  | Some (guard, Operation.ParseReport sample), Batch.CapturedHttp call ->
-      let live = guard.Transcript.snapshot in
-      guard.Transcript.action = Driver.ParseRequest && live.native_phase = 2 &&
-      Http.http_call_site call = site && Operation.check_parsed_request live sample &&
-      Operation.check_http_receipt sample call
-  | _, _ -> false
+    (entry:Batch.positioned_capture) : GTot (matched:bool{matched ==> capture_result_at input entry}) =
+  match guarded_operation_at input entry.callback_position with
+  | Some (guard, Operation.ParseReport sample) ->
+      (match entry.call with
+       | Batch.CapturedHttp call ->
+           let live = guard.Transcript.snapshot in
+           guard.Transcript.action = Driver.ParseRequest && live.native_phase = 2 &&
+           Http.http_call_site call = site && Operation.check_parsed_request live sample &&
+           Operation.check_http_receipt sample call
+       | _ -> false)
+  | _ -> false
 
 noextract type matched_http (input:list server_callback) (captures:Batch.captured_calls) (position:nat) =
   entry:(capture:Batch.positioned_capture{capture.callback_position == position}){
@@ -214,7 +277,7 @@ noextract let check_http_at (input:list server_callback) (captures:Batch.capture
   | None -> None
 
 private noextract let capture_matches (input:list server_callback) (site:Http.http_site)
-    (entry:Batch.positioned_capture) : GTot bool =
+    (entry:Batch.positioned_capture) : GTot (matched:bool{matched ==> capture_result_at input entry}) =
   match entry.call with
   | Batch.CapturedSeal _ | Batch.CapturedClose _ -> output_capture_matches input entry
   | Batch.CapturedHttp _ -> http_capture_matches input site entry
@@ -239,35 +302,6 @@ noextract noeq type capture_trace = {
   trace_site: Http.http_site;
   receipts: list Batch.positioned_capture;
 }
-
-type native_result =
-  | InputResult of Native.input_call_report & option U32.t
-  | HttpResult of Http.http_call_report
-  | SealResult of U32.t
-  | CloseResult of U32.t
-
-type native_observation = {
-  callback_position: option U128.t;
-  socket_token: U64.t;
-  readiness_mask: U32.t;
-  result: native_result;
-}
-
-private let native_result_of (event:Batch.wake_report) : Tot (option native_result) =
-  match event with
-  | Batch.OperationReport (Operation.ReceiveReport sample) ->
-      (match sample.native_input with
-       | Some words -> Some (InputResult (words, sample.fallback_close_word))
-       | None -> None)
-  | Batch.OperationReport (Operation.ParseReport sample) ->
-      (match sample.native_http with | Some words -> Some (HttpResult words) | None -> None)
-  | Batch.OperationReport (Operation.SealReport sample) ->
-      (match sample.seal_word with | Some word -> Some (SealResult word) | None -> None)
-  | Batch.OperationReport (Operation.RetirementReport sample) ->
-      (match sample.close_report with
-       | Some close -> (match close.close_word with | Some word -> Some (CloseResult word) | None -> None)
-       | None -> None)
-  | _ -> None
 
 private let native_observation_at (position:option U128.t) (row:server_callback)
   : Tot (option native_observation) =
@@ -352,6 +386,46 @@ noextract let native_observations_match_receipt_positions
   : Lemma (native_positions_match native
       (List.map (fun (entry:Batch.positioned_capture) -> entry.callback_position) trace.receipts)) =
   projected_positions_match 0 input
+
+private let rec observation_is_projected (input:list positioned_callback) (rank:nat)
+    (report:native_observation{
+      match List.nth input rank with
+      | Some row -> native_observation_at row.reported_position row.observation == Some report
+      | None -> False})
+  : Lemma (ensures (List.memP report (native_observations input))) (decreases input) =
+  match input with
+  | [] -> ()
+  | _ :: rest ->
+      if 0 < rank then (
+        assert (List.nth input rank == List.nth rest (rank - 1));
+        observation_is_projected rest (rank - 1) report
+      )
+
+(* A checked receipt certifies the ABI result at its actual callback row,
+   and that result occurs in the separately reported Rust list. *)
+noextract let receipt_justifies_native_observation
+    (input:list positioned_callback{positions_match input 0})
+    (native:list native_observation{check_native_observations input native})
+    (trace:capture_trace{check_capture_trace (flat_callbacks input) trace})
+    (entry:Batch.positioned_capture{List.memP entry trace.receipts})
+  : Lemma (match List.nth input entry.callback_position with
+      | Some row ->
+          (match native_observation_at row.reported_position row.observation with
+           | Some report ->
+               position_matches entry.callback_position report.callback_position /\
+               List.memP report native /\ native_result_matches_capture report.result entry.call
+           | None -> False)
+      | None -> False) =
+  let rank = entry.callback_position in
+  assert (capture_matches (flat_callbacks input) trace.trace_site entry);
+  checked_callback_position 0 input rank;
+  match List.nth input rank with
+  | Some row ->
+      report_position_is_preserved row.reported_position row.observation;
+      (match native_observation_at row.reported_position row.observation with
+       | Some report -> observation_is_projected input rank report
+       | None -> ())
+  | None -> ()
 
 private noextract let rec lookup_receipt (receipts:list Batch.positioned_capture) (position:nat)
   : GTot (found:option (entry:Batch.positioned_capture{entry.callback_position == position}){

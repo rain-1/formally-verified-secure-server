@@ -4,6 +4,7 @@ module Batch = Tls.ServerBatch
 module Driver = Tls.DriverProgress
 module Events = Tls.ConnectionLifetime
 module Http = Tls.HttpTrace
+module List = FStar.List.Tot
 module Poll = Tls.PollTranscript
 module Seq = FStar.Seq
 module Server = Tls.ServerReplay
@@ -78,3 +79,16 @@ let native_result_list_matches_the_callback (call:incomplete_call)
       not (Server.check_native_observations rows [{observed with socket_token = 2uL}]) /\
       not (Server.check_native_observations rows [{observed with readiness_mask = 4ul}]) /\
       not (Server.check_native_observations rows [{observed with result = Server.HttpResult wrong_status}])) = ()
+
+let indexed_http_receipt_certifies_reported_result (call:incomplete_call)
+  : Lemma (match List.nth (Server.native_observations (positioned_http call)) 0 with
+      | Some report ->
+          Server.position_matches 1 report.callback_position /\
+          report.socket_token == 1uL /\ report.readiness_mask == 1ul /\
+          Server.native_result_matches_capture report.result (Batch.CapturedHttp call)
+      | None -> False) =
+  let rows = positioned_http call in
+  let entry = http_receipt call 1 in
+  let trace = finite_receipt call [entry] in
+  ledger_accepts_one_exact_http_receipt call;
+  Server.receipt_justifies_native_observation rows (Server.native_observations rows) trace entry

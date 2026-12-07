@@ -1000,12 +1000,22 @@ noextract let native_receive_for_callback (aes:bool) (#now:nat)
 
 (* Bind the Rust report to the input call and, when needed, its fallback
    close. Application bytes come from the native input call's output span. *)
+noextract let receive_call_words (captured:Abi.receive_call) (application_capacity:nat)
+  : GTot Native.input_call_report =
+  let input = captured.input in
+  let native_capacity = match input.mode with
+    | Abi.Records application -> B.length application
+    | Abi.HybridHello -> application_capacity in
+  Native.input_call_report_at (Native.input_kind_of_mode input.mode) input.after input.result
+    (B.length input.wire) native_capacity
+
 noextract let receive_callback_matches (wire request:Seq.seq U8.t)
     (sample:receive_callback) (captured:Abi.receive_call)
-  : GTot (matches:bool{matches ==>
+  : GTot (matches:bool{matches ==> sample.fallback_close_word == Abi.close_word captured /\
       (match sample.native_input with
        | None -> False
-       | Some call -> call.kind == Native.input_kind_of_mode captured.input.mode)}) =
+       | Some call -> call == receive_call_words captured call.application_capacity /\
+           call.kind == Native.input_kind_of_mode captured.input.mode)}) =
   match sample.native_input with
   | None -> false
   | Some words ->
@@ -1039,8 +1049,7 @@ noextract let receive_callback_matches (wire request:Seq.seq U8.t)
             sample.next_suite = Prefix.native_cipher_suite closed input.state &&
             sample.initial_gate && sample.next_gate = not terminal && sample.close_queued = (terminal && not close_failed) &&
             words.application_capacity + Seq.length request = 8192 &&
-            words = Native.input_call_report_at (Native.input_kind_of_mode input.mode) input.after input.result
-                      (B.length input.wire) words.application_capacity &&
+            words = receive_call_words captured words.application_capacity &&
             (phase = 2 || delivered = 0) && sample.received = outcome &&
             sample.fallback_close_word = Abi.close_word captured && fallback_close_agrees sample &&
             Seq.eq wire actual_wire && Seq.eq sample.wire_after (Seq.slice actual_wire consumed (Seq.length actual_wire)) &&
