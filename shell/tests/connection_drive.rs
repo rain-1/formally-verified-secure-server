@@ -36,6 +36,7 @@ fn assert_native_input(native: Option<NativeInputReport>, wire_len: usize, words
     assert_eq!(
         native,
         Some(NativeInputReport {
+            kind: crate::tls_input::NativeInputKind::Records,
             wire_len,
             app_capacity: REQUEST_CAP,
             words,
@@ -180,6 +181,7 @@ mod core {
             self.receive.input(wire.len(), app.len(), || {
                 let words = Self::model_input(credentials, wire, output, app);
                 *native = Some(NativeInputReport {
+                    kind: crate::tls_input::NativeInputKind::Records,
                     wire_len: wire.len(),
                     app_capacity: app.len(),
                     words,

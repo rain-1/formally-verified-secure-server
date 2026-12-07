@@ -590,6 +590,7 @@ private let decode_native_counts (call:Native.input_call_report) : Tot (option r
   let status = U32.v call.status_word in
   if call.wire_length > 16700 || call.application_capacity > 8192 ||
      consumed > call.wire_length || emitted > 20480 || delivered > call.application_capacity ||
+     (call.kind = Native.HybridHello && delivered <> 0) ||
      status > 2 || (consumed = 0 && (emitted <> 0 || delivered <> 0 || status <> 0)) ||
      (status <> 0 && delivered <> 0) then None
   else Some {
@@ -607,6 +608,7 @@ let native_input_agrees (live:Snapshot.iteration) (sample:receive_callback) : To
        | _ -> false)
   | Some call ->
       0 < wire_length && call.wire_length = wire_length &&
+      (call.kind = Native.Records || live.native_phase = 0) &&
       call.application_capacity + Seq.length live.request = 8192 &&
       (match decode_native_counts call with
        | None -> false
@@ -1000,7 +1002,11 @@ noextract let native_receive_for_callback (aes:bool) (#now:nat)
 (* Both phase-0 entry points report these spans through the same Rust
    callback. The hybrid entry point has no native application buffer. *)
 noextract let phase0_callback_matches (wire request:Seq.seq U8.t)
-    (sample:receive_callback) (captured:Abi.receive_call) : GTot bool =
+    (sample:receive_callback) (captured:Abi.receive_call)
+  : GTot (matches:bool{matches ==>
+      (match sample.native_input with
+       | None -> False
+       | Some call -> call.kind == Native.input_kind_of_mode captured.input.mode)}) =
   match sample.native_input with
   | None -> false
   | Some words ->
@@ -1029,7 +1035,8 @@ noextract let phase0_callback_matches (wire request:Seq.seq U8.t)
             sample.next_suite = Prefix.native_cipher_suite closed input.state &&
             sample.initial_gate && sample.next_gate = not terminal && sample.close_queued = terminal &&
             capacity_matches && words.application_capacity + Seq.length request = 8192 &&
-            words = Native.input_call_report_at input.after input.result (B.length input.wire) words.application_capacity &&
+            words = Native.input_call_report_at (Native.input_kind_of_mode input.mode) input.after input.result
+                      (B.length input.wire) words.application_capacity &&
             words.delivered_word = 0ul && sample.received = outcome &&
             sample.fallback_close_word = Abi.close_word captured && fallback_close_agrees sample &&
             Seq.eq wire actual_wire && Seq.eq sample.wire_after (Seq.slice actual_wire consumed (Seq.length actual_wire)) &&

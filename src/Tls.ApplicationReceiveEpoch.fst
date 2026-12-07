@@ -160,7 +160,7 @@ noextract let observe_application_receive
           (App.Input result (report.completion = Some (Reactor.InterestChanged Events.WatchRead))) next
           (match result with | App.Delivered _ _ -> report.application | App.Terminal _ _ -> report.output | _ -> S.empty)} &
       (calls:Native.receive_call_reports{
-         calls.input_call == Some (Native.input_call_report_at after res (B.length wire) (B.length app)) /\
+         calls.input_call == Some (Native.input_call_report_at Native.Records after res (B.length wire) (B.length app)) /\
          calls.fallback_close_word == fallback_word} &
        native:option state_bytes &
        Epoch.step_report aes (Reactor.ApplicationHistory trace prior) at step
@@ -185,7 +185,7 @@ noextract let observe_application_receive
       event next data change in
   let gate = certify_receive_gate observed at before after st res fallback result registration_ok next data in
   let calls:Native.receive_call_reports = {
-    Native.input_call = Some (Native.input_call_report_at after res (B.length wire) (B.length app));
+    Native.input_call = Some (Native.input_call_report_at Native.Records after res (B.length wire) (B.length app));
     fallback_close_word = fallback_word;
   } in
   (| result, report, next, step,

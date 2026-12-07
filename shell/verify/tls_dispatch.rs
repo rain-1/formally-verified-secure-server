@@ -315,6 +315,7 @@ fn flight_retry_retains_exact_bytes_for_the_writable_wake() {
                     assert_eq!((suite_before, suite_after), (None, Some(CHACHA)));
                     assert!(gate_open_before && gate_open_after);
                     crate::core::assert_native_input_report(native, Some(NativeInputReport {
+                        kind: crate::tls_input::NativeInputKind::Records,
                         wire_len: CONSUMED + suffix.len(),
                         app_capacity: REQUEST_CAP,
                         words: [CONSUMED as u32, FLIGHT_LEN as u32, 0, 0],
@@ -455,6 +456,7 @@ fn flight_retry_retains_exact_bytes_for_the_writable_wake() {
                     assert!(gate_open_before && gate_open_after);
                     assert!(matches!(result, Ok(ReceiveStep::NeedMore)));
                     crate::core::assert_native_input_report(native, Some(NativeInputReport {
+                        kind: crate::tls_input::NativeInputKind::Records,
                         wire_len: spans.pending_wire.len(),
                         app_capacity: REQUEST_CAP,
                         words: [0; 4],

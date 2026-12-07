@@ -178,7 +178,7 @@ noextract let observe_handshake_receive
         Reactor.transport_event step ==
           Some (Hs.TlsResult result (report.completion = Some (Reactor.InterestChanged Events.WatchRead)))} &
       (calls:Native.receive_call_reports{
-         calls.input_call == Some (Native.input_call_report_at after res (B.length wire) 8192) /\
+         calls.input_call == Some (Native.input_call_report_at Native.Records after res (B.length wire) 8192) /\
          calls.fallback_close_word == fallback_word} &
        final:Epoch.epoch & Epoch.step_report aes (Reactor.HandshakeHistory trace prior) at step old final)) =
   let observed = Reactor.HandshakeHistory trace prior in
@@ -195,7 +195,7 @@ noextract let observe_handshake_receive
     reg next report.output old current in
   let (| final, certificate |) = certified in
   let calls:Native.receive_call_reports = {
-    Native.input_call = Some (Native.input_call_report_at after res (B.length wire) 8192);
+    Native.input_call = Some (Native.input_call_report_at Native.Records after res (B.length wire) 8192);
     fallback_close_word = fallback_word;
   } in
   (| result, report, next, step, (| calls, final, certificate |) |)

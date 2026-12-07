@@ -36,6 +36,7 @@ where
     assert!(ptr::eq(&*app, call.app));
     assert!(ptr::eq(output.as_ptr(), call.output));
     *native = Some(NativeInputReport {
+        kind: crate::tls_input::NativeInputKind::Records,
         wire_len: wire.len(),
         app_capacity: app.len(),
         words: call.words,
@@ -180,6 +181,7 @@ fn receive_action_observes_the_committed_spans() {
         crate::core::assert_native_input_report(
             native,
             (wire_len != 0).then_some(NativeInputReport {
+                kind: crate::tls_input::NativeInputKind::Records,
                 wire_len,
                 app_capacity: REQUEST_CAP - request_len,
                 words: call.words,

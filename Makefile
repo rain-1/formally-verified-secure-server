@@ -127,7 +127,7 @@ verify-shell-tls: verify-pqc-abi verify-shell-startup
 	  --cbmc-args --arrays-uf-always
 	$(KANI) -Z unstable-options --target-dir _build/kani/credential shell/verify/tls_credential.rs \
 	  --cbmc-args --arrays-uf-always
-	RUSTFLAGS="$(strip $(RUSTFLAGS) --check-cfg=cfg(kani_dispatch))" \
+	RUSTFLAGS="$(strip $(RUSTFLAGS) --edition=2021 --check-cfg=cfg(kani_dispatch))" \
 	  $(KANI) -Z stubbing --target-dir _build/kani/credential-abi shell/verify/tls_credential_abi.rs
 	RUSTFLAGS="$(strip $(RUSTFLAGS) --edition=2021 --cfg=kani_dispatch --check-cfg=cfg(kani_dispatch) --check-cfg=cfg(test))" \
 	  $(KANI) -Z stubbing -Z unstable-options --target-dir _build/kani/drive-actions \

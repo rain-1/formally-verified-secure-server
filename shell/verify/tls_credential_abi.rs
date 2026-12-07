@@ -43,6 +43,7 @@ mod deployed {
         match (actual, expected) {
             (None, None) => (),
             (Some(actual), Some(expected)) => {
+                assert_eq!(actual.kind, expected.kind);
                 assert_eq!(actual.wire_len, expected.wire_len);
                 assert_eq!(actual.app_capacity, expected.app_capacity);
                 let [consumed, output, app, status] = actual.words;
@@ -563,11 +564,11 @@ mod deployed {
             state.add(handoff.state_at).write(handoff.state_byte);
             transcript.add(handoff.transcript_at).write(handoff.transcript_byte);
         }
-        state.write(1);
-        result.write(input_len);
-        result.add(1).write(12);
+        state.write(cut.next_phase);
+        result.write(cut.consumed);
+        result.add(1).write(cut.emitted);
         result.add(2).write(0);
-        result.add(3).write(0);
+        result.add(3).write(cut.status);
     }
 
     #[kani::proof]
@@ -602,38 +603,54 @@ mod deployed {
         let mut out = [0; RECORD_OUTPUT_CAP];
         let mut app = [42; 1];
         let mut state = TlsState::new(&credentials);
+        let incomplete: bool = kani::any();
+        let (consumed, emitted, next_phase) = if incomplete {
+            (0, 0, 0)
+        } else {
+            (input_len as u32, 12, 1)
+        };
         unsafe {
-            HYBRID_HANDOFF = Some(HybridHandoff {
-                state: state.state.0.as_ptr(),
-                transcript: state.transcript.as_ptr(),
-                state_at: kani::any_where(|&at| 0 < at && at < STATE_LEN),
-                transcript_at: kani::any_where(|&at| at < TRANSCRIPT_LEN),
-                state_byte: kani::any(),
-                transcript_byte: kani::any(),
-            });
+            if !incomplete {
+                HYBRID_HANDOFF = Some(HybridHandoff {
+                    state: state.state.0.as_ptr(),
+                    transcript: state.transcript.as_ptr(),
+                    state_at: kani::any_where(|&at| 0 < at && at < STATE_LEN),
+                    transcript_at: kani::any_where(|&at| at < TRANSCRIPT_LEN),
+                    state_byte: kani::any(),
+                    transcript_byte: kani::any(),
+                });
+            }
             INPUT_LENGTHS = (input_len, app.len());
             ENTROPY_LENGTH = 128;
             ENTROPY_PROBE = (index, kani::any());
             HANDSHAKE_INPUT = Some(HandshakeInput {
                 wire: input.as_ptr(), app: app.as_ptr(), output: out.as_ptr(),
-                probe: 0, marker: 0, phase: 0, next_phase: 1,
-                consumed: input_len as u32, emitted: 12, status: 0,
+                probe: 0, marker: 0, phase: 0, next_phase,
+                consumed, emitted, status: 0,
             });
         }
         let mut native = None;
         let record = state.input(&input[..input_len], &mut out, &mut app, &mut native).unwrap();
-        assert_eq!(record.consumed, input_len);
-        assert_eq!(record.output, 12);
+        assert_eq!(record.consumed, consumed as usize);
+        assert_eq!(record.output, emitted as usize);
         assert_eq!(record.app, 0);
         assert_eq!(app, [42]);
-        assert_eq!(state.phase(), 1);
-        let [consumed, output, delivered, status] = native.unwrap().words;
-        assert_eq!(consumed, input_len as u32);
-        assert_eq!(output, 12);
-        assert_eq!(delivered, 0);
-        assert_eq!(status, 0);
+        assert_eq!(state.phase(), next_phase);
+        assert!(state.receive_gate_open());
+        assert_native_input_report(
+            native,
+            Some(NativeInputReport {
+                kind: NativeInputKind::HybridHello,
+                wire_len: input_len,
+                app_capacity: app.len(),
+                words: [consumed, emitted, 0, 0],
+            }),
+        );
         assert_eq!(unsafe { ENTROPY_CALLS }, 1);
         assert_eq!(unsafe { CORE_CALLS }, 1);
+        if incomplete {
+            return;
+        }
 
         // A modeled Finished consumes the original native state and transcript.
         let finished_len: usize = kani::any_where(|&len| (58..=16645).contains(&len));
@@ -657,8 +674,15 @@ mod deployed {
             .input(&input[..finished_len], &mut out, &mut app, &mut native)
             .unwrap();
         assert_eq!((record.consumed, record.output, record.app), (finished_len, 0, 0));
-        let [consumed, output, delivered, status] = native.unwrap().words;
-        assert_eq!((consumed, output, delivered, status), (finished_len as u32, 0, 0, 0));
+        assert_native_input_report(
+            native,
+            Some(NativeInputReport {
+                kind: NativeInputKind::Records,
+                wire_len: finished_len,
+                app_capacity: app.len(),
+                words: [finished_len as u32, 0, 0, 0],
+            }),
+        );
         assert_eq!(app, [42]);
         assert_eq!(state.phase(), 2);
         assert_eq!(unsafe { ENTROPY_CALLS }, 1);
@@ -1069,6 +1093,7 @@ mod deployed {
         assert_native_input_report(
             native_report,
             (input_len != 0).then_some(NativeInputReport {
+                kind: crate::tls_input::NativeInputKind::Records,
                 wire_len: input_len,
                 app_capacity: REQUEST_CAP - old_request,
                 words: native.words,
@@ -1301,6 +1326,7 @@ mod deployed {
         assert_native_input_report(
             native,
             (has_input && !failed).then_some(NativeInputReport {
+                kind: crate::tls_input::NativeInputKind::Records,
                 wire_len: available,
                 app_capacity: REQUEST_CAP,
                 words: [consumed as u32, emitted as u32, 0, status],

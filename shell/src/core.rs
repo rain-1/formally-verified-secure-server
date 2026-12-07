@@ -4,7 +4,9 @@ use std::sync::OnceLock;
 
 use crate::site::Site;
 use crate::socket_io::{NativeHttpReport, Reply};
-use crate::tls_input::{NativeInputReport, ReceiveGate, Record, RECORD_OUTPUT_CAP, REQUEST_CAP};
+use crate::tls_input::{
+    NativeInputKind, NativeInputReport, ReceiveGate, Record, RECORD_OUTPUT_CAP, REQUEST_CAP,
+};
 
 pub const HEADER_CAP: usize = 4096;
 pub const MAX_PLAINTEXT: usize = 16384;
@@ -247,7 +249,7 @@ impl<'cred> TlsState<'cred> {
             // Fixed arrays enforce the state, transcript, key, random, and output
             // lengths. The independently owned immutable inputs and exclusive
             // mutable borrows enforce the core's buffer-disjointness requirements.
-            unsafe {
+            let kind = unsafe {
                 if hybrid_hello {
                     Tls_ReceiveAbi_input_hello(
                         state.0.as_mut_ptr(),
@@ -261,6 +263,7 @@ impl<'cred> TlsState<'cred> {
                         out.as_mut_ptr(),
                         result.as_mut_ptr(),
                     );
+                    NativeInputKind::HybridHello
                 } else {
                     Tls_ReceiveAbi_input(
                         state.0.as_mut_ptr(),
@@ -276,9 +279,11 @@ impl<'cred> TlsState<'cred> {
                         app.len() as u32,
                         result.as_mut_ptr(),
                     );
+                    NativeInputKind::Records
                 }
-            }
+            };
             *native = Some(NativeInputReport {
+                kind,
                 wire_len: input.len(),
                 app_capacity: app.len(),
                 words: result,

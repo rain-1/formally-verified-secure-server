@@ -24,7 +24,15 @@ open Tls.Conn
 
 #set-options "--fuel 2 --ifuel 1 --split_queries always --z3rlimit 400"
 
+type input_kind =
+  | Records
+  | HybridHello
+
+noextract let input_kind_of_mode (mode:Abi.receive_mode) : Tot input_kind =
+  match mode with | Abi.Records _ -> Records | Abi.HybridHello -> HybridHello
+
 type input_call_report = {
+  kind: input_kind;
   wire_length: nat;
   application_capacity: nat;
   consumed_word: U32.t;
@@ -55,8 +63,9 @@ noextract type fallback_call (after closed:HS.mem) (st:stb) (out:ibuf{B.length o
      | Some length -> B.live closed out /\ alert_output after st 1uy 0uy (B.as_seq closed out) length closed
      | None -> True)}
 
-noextract let input_call_report_at (after:HS.mem) (res:resb{B.live after res})
+noextract let input_call_report_at (kind:input_kind) (after:HS.mem) (res:resb{B.live after res})
     (wire_length application_capacity:nat) : GTot input_call_report = {
+  kind;
   wire_length;
   application_capacity;
   consumed_word = B.get after res 0;
@@ -394,7 +403,7 @@ noextract noeq type measured_input_call = {
 }
 
 noextract let measured_input_report (call:measured_input_call) : GTot input_call_report =
-  input_call_report_at call.input_after call.input_result (B.length call.input_wire) (B.length call.input_application)
+  input_call_report_at Records call.input_after call.input_result (B.length call.input_wire) (B.length call.input_application)
 
 noextract let input_needs_close (call:measured_input_call) : GTot bool =
   B.get call.input_after call.input_result 3 = 2ul && B.get call.input_after call.input_result 1 = 0ul
