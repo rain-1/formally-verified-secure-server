@@ -58,3 +58,23 @@ let ledger_rejects_missing_duplicate_shifted_or_extra_receipts (call:incomplete_
 
 let ledger_rejects_another_socket_guard (call:incomplete_call)
   : Lemma (not (Server.check_capture_trace (http_rows call 2uL) (finite_receipt call [http_receipt call 1]))) = ()
+
+private noextract let positioned_http (call:incomplete_call) : GTot (list Server.positioned_callback) =
+  match http_rows call 1uL with
+  | [guard; operation] ->
+      [{Server.reported_position = Some (U128.uint_to_t 0); observation = guard};
+       {Server.reported_position = Some (U128.uint_to_t 1); observation = operation}]
+  | _ -> []
+
+let native_result_list_matches_the_callback (call:incomplete_call)
+  : Lemma (let rows = positioned_http call in
+      let report = Http.http_result_report call in
+      let observed : Server.native_observation = { callback_position = Some (U128.uint_to_t 1);
+        socket_token = 1uL; readiness_mask = 1ul; result = Server.HttpResult report } in
+      let wrong_status = {report with result_words = Seq.upd report.result_words 0 1ul} in
+      Server.check_native_observations rows [observed] /\
+      not (Server.check_native_observations rows []) /\
+      not (Server.check_native_observations rows [{observed with callback_position = None}]) /\
+      not (Server.check_native_observations rows [{observed with socket_token = 2uL}]) /\
+      not (Server.check_native_observations rows [{observed with readiness_mask = 4ul}]) /\
+      not (Server.check_native_observations rows [{observed with result = Server.HttpResult wrong_status}])) = ()

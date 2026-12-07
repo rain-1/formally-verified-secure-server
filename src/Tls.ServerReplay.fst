@@ -10,6 +10,7 @@ module HS = FStar.HyperStack
 module Http = Tls.HttpTrace
 module List = FStar.List.Tot
 module Loop = Tls.ServerLoop
+module Native = Tls.NativeReceive
 module Operation = Tls.ActionEpoch
 module Poll = Tls.ReactorPoll
 module Prefix = Tls.RecordPrefix
@@ -20,6 +21,7 @@ module State = Tls.State
 module Transcript = Tls.PollTranscript
 module UInt = FStar.UInt
 module U32 = FStar.UInt32
+module U64 = FStar.UInt64
 module U128 = FStar.UInt128
 
 #set-options "--fuel 2 --ifuel 1 --split_queries always --z3rlimit 250"
@@ -238,17 +240,60 @@ noextract noeq type capture_trace = {
   receipts: list Batch.positioned_capture;
 }
 
-let reports_native_call (row:server_callback) : Tot bool =
+type native_result =
+  | InputResult of Native.input_call_report & option U32.t
+  | HttpResult of Http.http_call_report
+  | SealResult of U32.t
+  | CloseResult of U32.t
+
+type native_observation = {
+  callback_position: option U128.t;
+  socket_token: U64.t;
+  readiness_mask: U32.t;
+  result: native_result;
+}
+
+private let native_result_of (event:Batch.wake_report) : Tot (option native_result) =
+  match event with
+  | Batch.OperationReport (Operation.ReceiveReport sample) ->
+      (match sample.native_input with
+       | Some words -> Some (InputResult (words, sample.fallback_close_word))
+       | None -> None)
+  | Batch.OperationReport (Operation.ParseReport sample) ->
+      (match sample.native_http with | Some words -> Some (HttpResult words) | None -> None)
+  | Batch.OperationReport (Operation.SealReport sample) ->
+      (match sample.seal_word with | Some word -> Some (SealResult word) | None -> None)
+  | Batch.OperationReport (Operation.RetirementReport sample) ->
+      (match sample.close_report with
+       | Some close -> (match close.close_word with | Some word -> Some (CloseResult word) | None -> None)
+       | None -> None)
+  | _ -> None
+
+private let native_observation_at (position:option U128.t) (row:server_callback)
+  : Tot (option native_observation) =
   match row with
   | Socket (Batch.WakeCallback wake) ->
-      (match wake.observation with
-       | Batch.OperationReport (Operation.ReceiveReport sample) -> Some? sample.native_input
-       | Batch.OperationReport (Operation.ParseReport sample) -> Some? sample.native_http
-       | Batch.OperationReport (Operation.SealReport sample) -> Some? sample.seal_word
-       | Batch.OperationReport (Operation.RetirementReport sample) ->
-           (match sample.close_report with | Some close -> Some? close.close_word | None -> false)
-       | _ -> false)
-  | _ -> false
+      (match native_result_of wake.observation with
+       | Some result -> Some {callback_position = position; socket_token = wake.token;
+           readiness_mask = wake.raw_mask; result}
+       | None -> None)
+  | _ -> None
+
+let reports_native_call (row:server_callback) : Tot bool = Some? (native_observation_at None row)
+
+let rec native_observations (input:list positioned_callback) : Tot (list native_observation)
+    (decreases input) =
+  match input with
+  | [] -> []
+  | row :: rest ->
+      let later = native_observations rest in
+      match native_observation_at row.reported_position row.observation with
+      | Some callback -> callback :: later
+      | None -> later
+
+let check_native_observations (input:list positioned_callback) (native:list native_observation)
+  : Tot (matched:bool{matched <==> native == native_observations input}) =
+  native = native_observations input
 
 let rec receipt_positions (input:list server_callback) (start:nat) : Tot (list nat) (decreases input) =
   match input with
@@ -274,6 +319,39 @@ noextract let check_capture_trace (input:list server_callback) (trace:capture_tr
         capture_matches input trace.trace_site entry)}) =
   List.map (fun (entry:Batch.positioned_capture) -> entry.callback_position) trace.receipts = receipt_positions input 0 &&
   all_receipts_match input trace.trace_site trace.receipts
+
+let rec native_positions_match (observed:list native_observation) (positions:list nat)
+  : Tot bool (decreases observed) =
+  match observed, positions with
+  | [], [] -> true
+  | report :: later, position :: rest ->
+      position_matches position report.callback_position && native_positions_match later rest
+  | _, _ -> false
+
+private let report_position_is_preserved (position:option U128.t) (row:server_callback)
+  : Lemma (match native_observation_at position row with
+      | Some report -> reports_native_call row /\ report.callback_position == position
+      | None -> not (reports_native_call row)) = ()
+
+private let rec projected_positions_match (start:nat)
+    (input:list positioned_callback{positions_match input start})
+  : Lemma (ensures (native_positions_match (native_observations input)
+      (receipt_positions (flat_callbacks input) start))) (decreases input) =
+  match input with
+  | [] -> ()
+  | row :: rest ->
+      report_position_is_preserved row.reported_position row.observation;
+      projected_positions_match (start + 1) rest
+
+(* The two checked lists agree at every corresponding ordinal. The Rust
+   counter may saturate, so only the ghost receipt always has a natural index. *)
+noextract let native_observations_match_receipt_positions
+    (input:list positioned_callback{positions_match input 0})
+    (native:list native_observation{check_native_observations input native})
+    (trace:capture_trace{check_capture_trace (flat_callbacks input) trace})
+  : Lemma (native_positions_match native
+      (List.map (fun (entry:Batch.positioned_capture) -> entry.callback_position) trace.receipts)) =
+  projected_positions_match 0 input
 
 private noextract let rec lookup_receipt (receipts:list Batch.positioned_capture) (position:nat)
   : GTot (found:option (entry:Batch.positioned_capture{entry.callback_position == position}){
@@ -585,14 +663,16 @@ noextract let check_run (aes:bool) (input:list server_callback) (captures:Batch.
 
 (* Only the checked enumeration is erased before flat replay. Its row
    offsets are then the indices used to select native receipts. *)
-noextract let check_positioned_run (aes:bool) (input:list positioned_callback) (trace:capture_trace)
+noextract let check_positioned_run (aes:bool) (input:list positioned_callback)
+    (native:list native_observation) (trace:capture_trace)
   : GTot (checked:option (run:completed_run aes trace.trace_site (flat_callbacks input){
-      positions_match input 0 /\ check_capture_trace (flat_callbacks input) trace /\
+      positions_match input 0 /\ native == native_observations input /\ check_capture_trace (flat_callbacks input) trace /\
       starts_with_site aes trace.trace_site (flat_callbacks input)}){
-      Some? checked <==> positions_match input 0 /\ check_capture_trace (flat_callbacks input) trace /\
+      Some? checked <==> positions_match input 0 /\ native == native_observations input /\
+        check_capture_trace (flat_callbacks input) trace /\
         Some? (check_run aes (flat_callbacks input) (index_captures trace))}) =
   let flat = flat_callbacks input in
-  if positions_match input 0 && check_capture_trace flat trace then
+  if positions_match input 0 && check_native_observations input native && check_capture_trace flat trace then
     match check_run aes flat (index_captures trace) with
     | None -> None
     | Some run -> Some run
@@ -622,13 +702,14 @@ noextract let check_run_from_directory (aes:bool) (startup:list Directory.observ
        | Some server -> Some {loaded; server})
 
 noextract let check_positioned_run_from_directory (aes:bool) (startup:list Directory.observation)
-    (input:list positioned_callback) (trace:capture_trace)
+    (input:list positioned_callback) (native:list native_observation) (trace:capture_trace)
   : GTot (checked:option (run:run_from_directory aes trace.trace_site startup (flat_callbacks input){
-      positions_match input 0 /\ check_capture_trace (flat_callbacks input) trace}){
-      Some? checked <==> positions_match input 0 /\ check_capture_trace (flat_callbacks input) trace /\
+      positions_match input 0 /\ native == native_observations input /\ check_capture_trace (flat_callbacks input) trace}){
+      Some? checked <==> positions_match input 0 /\ native == native_observations input /\
+        check_capture_trace (flat_callbacks input) trace /\
         Some? (check_run_from_directory aes startup (flat_callbacks input) (index_captures trace))}) =
   let flat = flat_callbacks input in
-  if positions_match input 0 && check_capture_trace flat trace then
+  if positions_match input 0 && check_native_observations input native && check_capture_trace flat trace then
     match check_run_from_directory aes startup flat (index_captures trace) with
     | None -> None
     | Some run -> Some run
