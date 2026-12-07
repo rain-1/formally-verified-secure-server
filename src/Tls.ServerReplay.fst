@@ -1,15 +1,24 @@
 module Tls.ServerReplay
 
+module Abi = Tls.ReceiveAbi
+module B = LowStar.Buffer
 module Batch = Tls.ServerBatch
 module Directory = Site.DirectoryReplay
 module Driver = Tls.DriverProgress
 module Events = Tls.ConnectionLifetime
+module HS = FStar.HyperStack
 module Http = Tls.HttpTrace
 module List = FStar.List.Tot
 module Loop = Tls.ServerLoop
 module Operation = Tls.ActionEpoch
+module Poll = Tls.ReactorPoll
+module Prefix = Tls.RecordPrefix
 module Seq = FStar.Seq
 module Snap = Site.Snapshot
+module Snapshot = Tls.ReactorSnapshot
+module State = Tls.State
+module Transcript = Tls.PollTranscript
+module U32 = FStar.UInt32
 module U128 = FStar.UInt128
 
 #set-options "--fuel 2 --ifuel 1 --split_queries always --z3rlimit 250"
@@ -67,6 +76,81 @@ noextract type matched_phase0_receive (input:list server_callback) (captures:Bat
 noextract let check_phase0_receive_at (input:list server_callback) (captures:Batch.captured_calls)
     (position:pos) : GTot (option (matched_phase0_receive input captures position)) =
   check_receive_at 0 input captures position
+
+private noextract let output_state_matches (live:Snapshot.iteration) (before:HS.mem)
+    (st:State.stb{B.live before st}) : GTot bool =
+  live.native_phase = 2 && State.phase_at before st = 2uy &&
+  live.suite = Prefix.native_cipher_suite before st &&
+  live.aes_enabled = (B.get before st (U32.v State.o_aesok) = 1uy) &&
+  Seq.length live.queued = 0 && not live.closing
+
+private noextract let seal_capture_matches (live:Snapshot.iteration) (report:Poll.staged_response)
+    (call:Abi.seal_call) : GTot bool =
+  match report.plaintext with
+  | None -> false
+  | Some plain ->
+      0 < Snapshot.response_remaining live && report.seal_ok && Poll.check_staged_response live report &&
+      output_state_matches live call.seal_before call.seal_state && report.seal_word = Some call.seal_word &&
+      Seq.eq plain (B.as_seq call.seal_before call.seal_plain) && Seq.eq report.output (Abi.seal_call_bytes call)
+
+private noextract let close_capture_matches (live:Snapshot.iteration) (report:Poll.retirement_callback)
+    (call:Abi.close_call) : GTot bool =
+  match Poll.retirement_from_callback report, report.close_report with
+  | Some retired, Some seen ->
+      (match retired.Poll.retirement with
+       | Poll.RetiredClose (Some output) ->
+           Snapshot.response_remaining live = 0 && Poll.check_retired_reply live retired &&
+           output_state_matches live call.close_before call.close_state && seen.Poll.close_word = Some call.close_word &&
+           Seq.eq output (Abi.close_call_bytes call)
+       | _ -> false)
+  | _, _ -> false
+
+private noextract let output_capture_matches (input:list server_callback) (entry:Batch.positioned_capture)
+  : GTot bool =
+  let position = entry.callback_position in
+  if position = 0 then false
+  else
+    match List.nth input (position - 1), List.nth input position with
+    | Some (Socket (Batch.WakeCallback preceding)), Some (Socket (Batch.WakeCallback operation)) ->
+        preceding.token = operation.token && preceding.raw_mask = operation.raw_mask &&
+        (match preceding.observation, operation.observation with
+         | Batch.GuardReport raw, Batch.OperationReport report ->
+             (match Transcript.guard_from_callback raw with
+              | Some guard ->
+                  guard.Transcript.action = Driver.Respond &&
+                  (match report, entry.call with
+                   | Operation.SealReport seal, Batch.CapturedSeal call -> seal_capture_matches guard.Transcript.snapshot seal call
+                   | Operation.RetirementReport close, Batch.CapturedClose call -> close_capture_matches guard.Transcript.snapshot close call
+                   | _, _ -> false)
+              | None -> false)
+         | _, _ -> false)
+    | _, _ -> false
+
+noextract type matched_output (input:list server_callback) (captures:Batch.captured_calls) (position:nat) =
+  entry:(capture:Batch.positioned_capture{capture.callback_position == position}){
+    captures.capture_at position == Some entry /\ output_capture_matches input entry}
+
+(* A successful seal or close uses the receipt at its own operation row. *)
+noextract let check_output_at (input:list server_callback) (captures:Batch.captured_calls) (position:nat)
+  : GTot (option (matched_output input captures position)) =
+  match captures.capture_at position with
+  | Some entry -> if output_capture_matches input entry then Some entry else None
+  | None -> None
+
+private noextract let observers_for_stream (aes:bool) (input:list server_callback) (captures:Batch.captured_calls)
+  : GTot (native:Batch.positioned_native_observers aes{native.site == captures.captured_site}) =
+  let checked : Batch.captured_calls = {
+    Batch.captured_site = captures.captured_site;
+    capture_at = (fun position ->
+      match captures.capture_at position with
+      | Some entry ->
+          (match entry.call with
+           | Batch.CapturedSeal _ | Batch.CapturedClose _ ->
+               if output_capture_matches input entry then Some entry else None
+           | Batch.CapturedReceive _ | Batch.CapturedHttp _ -> Some entry)
+      | None -> None);
+  } in
+  Batch.observers_from_captures aes checked
 
 noeq type callback_prefix (#a:Type0) (wrap:a -> server_callback) (input:list server_callback) = {
   rows: list a;
@@ -323,13 +407,13 @@ noextract let check_run (aes:bool) (input:list server_callback) (captures:Batch.
           if tls_aes = Some aes && site = captures.captured_site then
             Some? checked <==>
               Some? (check_started aes (Batch.start_iterations aes site at) rest 1
-                       (Batch.observers_from_captures aes captures))
+                       (observers_for_stream aes input captures))
           else None? checked
       | _ -> None? checked}) =
   match input with
   | Started site tls_aes at :: rest ->
       if tls_aes = Some aes && site = captures.captured_site then
-        let native = Batch.observers_from_captures aes captures in
+        let native = observers_for_stream aes input captures in
         (match prepend_callbacks [Started site tls_aes at]
             (check_started aes (Batch.start_iterations aes site at) rest 1 native) with
          | None -> None
