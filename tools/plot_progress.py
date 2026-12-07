@@ -28,6 +28,16 @@ INK = "#192c27"
 MUTED = "#516760"
 PAPER = "#fcfdfb"
 PQC_COLOR = "#79500e"
+INVENTORY_COLOR = "#41606f"
+TRUST_COLOR = "#9a3b26"
+# Proof inventory entries contain the title, grep options, paths, scale, color, and unit label.
+INVENTORY = (
+    ("F* source lines", ["-c", "-e", ""], ["src/*.fst", "src/*.fsti"], 1000, INVENTORY_COLOR, "thousands"),
+    ("Kani proof attributes", ["-c", "-E", "-e", r"^[[:space:]]*#\[kani::proof\]"], ["shell/*.rs"], 1,
+     INVENTORY_COLOR, "attributes in source"),
+    ("Trusted F* bindings", ["-c", "-E", "-e", r"^\s*assume\s+val\b"], ["src/*.fst", "src/*.fsti"], 1,
+     TRUST_COLOR, "assume val declarations"),
+)
 
 
 def git(*args):
@@ -84,6 +94,21 @@ def hybrid_proof_label(readme, has_layout_proof):
     return None
 
 
+def grep_total(revision, options, paths):
+    """Sum git grep match counts at a commit, or in the working tree."""
+    where = ["--untracked"] if revision == "Working tree" else [revision]
+    result = subprocess.run(["git", "grep", *options, *where, "--", *paths], cwd=ROOT,
+                            capture_output=True, text=True)
+    if result.returncode not in (0, 1):
+        raise SystemExit(result.stderr.strip())
+    return sum(int(line.rsplit(":", 1)[1]) for line in result.stdout.splitlines())
+
+
+def inventory(revisions):
+    return [[grep_total(revision, options, paths) / scale for revision in revisions]
+            for _, options, paths, scale, _, _ in INVENTORY]
+
+
 def history(*, committed_only=False):
     current_readme = git("show", "HEAD:README.md") if committed_only else (ROOT / "README.md").read_text(encoding="utf-8")
     credits = milestone_credits(current_readme)
@@ -124,17 +149,17 @@ def draw(snapshots, output):
     baseline = dict.fromkeys(latest, (0, "", "🔴"))
     revisions, rows, hybrid_proofs = zip(("0% baseline", baseline, None), *snapshots)
 
-    figure, axis = plt.subplots(figsize=(11.3, 5.9), facecolor=PAPER)
-    figure.subplots_adjust(left=0.085, right=0.680, bottom=0.20, top=0.73)
-    figure.text(0.04, 0.92, "Formalization progress", fontsize=25, weight="bold", color=INK)
+    figure = plt.figure(figsize=(11.3, 8.6), facecolor=PAPER)
+    axis = figure.add_axes((0.085, 0.425, 0.595, 0.38))
+    figure.text(0.04, 0.945, "Formalization progress", fontsize=25, weight="bold", color=INK)
     commit_count = len(snapshots) - (snapshots[-1][0] == "Working tree")
-    figure.text(0.04, 0.86, f"Recorded milestone percentages across {commit_count} mainline commits",
+    figure.text(0.04, 0.905, f"Recorded milestone percentages across {commit_count} mainline commits",
                 fontsize=12, color=MUTED)
     handles = [
         Line2D([], [], color=color, marker=marker, linestyle="none", label=name)
         for name, color, marker in STATUS_STYLES.values()
     ]
-    figure.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.035, 0.835),
+    figure.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.035, 0.892),
                   frameon=False, ncols=4, fontsize=10, labelcolor=INK)
 
     axis.set_facecolor(PAPER)
@@ -191,13 +216,46 @@ def draw(snapshots, output):
     axis.set_xlim(-0.15, len(revisions) - 0.85)
     levels = [0, 25, 50, 75, 100]
     axis.set_yticks(levels, labels=[f"{level}%" for level in levels])
-    axis.set_xticks(range(len(revisions)), labels=revisions, rotation=55, ha="right",
+    # Space the labels evenly and keep both endpoints as the history grows.
+    tick_count = min(26, len(revisions))
+    ticks = [round(i * (len(revisions) - 1) / (tick_count - 1)) for i in range(tick_count)]
+    axis.set_xticks(ticks, labels=[revisions[i] for i in ticks], rotation=55, ha="right",
                     rotation_mode="anchor")
     axis.tick_params(axis="both", length=0, labelsize=9, colors=MUTED, pad=7)
     axis.spines[:].set_visible(False)
     axis.set_xlabel("Git history · oldest to newest", color=MUTED, fontsize=10, labelpad=12)
+    draw_inventory(figure, revisions[1:])
     figure.savefig(output, dpi=150, metadata={"Software": "tools/plot_progress.py"})
     plt.close(figure)
+
+
+def draw_inventory(figure, revisions):
+    """Small panels of proof volume and trusted bindings at the same commits."""
+    figure.text(0.04, 0.245, "Proof inventory at each charted commit", fontsize=13, weight="bold", color=INK)
+    figure.text(0.04, 0.218, "Counts from the source at each commit",
+                fontsize=10, color=MUTED)
+    pending = revisions[-1] == "Working tree"
+    for panel, (values, (title, _, _, scale, color, note)) in enumerate(zip(inventory(revisions), INVENTORY)):
+        axis = figure.add_axes((0.085 + panel * 0.31, 0.045, 0.25, 0.13))
+        axis.set_facecolor(PAPER)
+        steps = range(len(values))
+        committed = len(values) - pending
+        axis.step(steps[:committed], values[:committed], where="post", color=color, linewidth=1.8)
+        axis.fill_between(steps[:committed], values[:committed], step="post", color=color, alpha=0.08)
+        if pending:
+            axis.step(steps[-2:], values[-2:], where="post", color=color, linewidth=1.8, linestyle="--")
+            axis.scatter(steps[-1], values[-1], s=18, facecolors=PAPER, edgecolors=color, zorder=3)
+        first, last = values[0], values[-1]
+        shown = (lambda v: f"{v:.1f}k") if scale == 1000 else (lambda v: f"{v:.0f}")
+        axis.set_title(f"{title} · {shown(last)}", loc="left", fontsize=10.5, color=color, weight="bold", pad=14)
+        axis.text(0, 1.03, f"{note} · from {shown(first)}", transform=axis.transAxes, fontsize=8.5, color=MUTED)
+        axis.set_ylim(0, max(values) * 1.15 or 1)
+        axis.set_xlim(0, len(values) - 1)
+        axis.set_xticks([0, len(values) - 1], labels=["oldest", "newest"])
+        axis.yaxis.set_major_locator(plt.MaxNLocator(3, integer=scale == 1))
+        axis.tick_params(axis="both", length=0, labelsize=8, colors=MUTED, pad=4)
+        axis.grid(axis="y", color="#dde3e7", linewidth=0.8)
+        axis.spines[:].set_visible(False)
 
 
 if __name__ == "__main__":
