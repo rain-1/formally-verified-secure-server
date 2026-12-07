@@ -145,7 +145,8 @@ noextract let request_line (s:S.seq U8.t) (meth:U32.t) (off len:nat) : prop =
 val find_byte : b:ibuf -> hi:idx b -> i:idx b{U32.v i <= U32.v hi} -> c:U8.t
   -> Stack U32.t (requires fun h -> B.live h b)
      (ensures fun h0 r h1 -> h0 == h1 /\ U32.v i <= U32.v r /\ U32.v r <= U32.v hi /\
-        (U32.v r < U32.v hi ==> S.index (B.as_seq h0 b) (U32.v r) == c))
+        (U32.v r < U32.v hi ==> S.index (B.as_seq h0 b) (U32.v r) == c) /\
+        (forall (j:nat{U32.v i <= j /\ j < U32.v r}). S.index (B.as_seq h0 b) j <> c))
      (decreases (U32.v hi - U32.v i))
 let rec find_byte b hi i c =
   if i = hi then hi else if B.index b i = c then i else find_byte b hi (U32.add i 1ul) c
@@ -154,7 +155,9 @@ let rec find_byte b hi i c =
 val find_crlf : b:ibuf -> hi:idx b -> i:idx b{U32.v i <= U32.v hi}
   -> Stack U32.t (requires fun h -> B.live h b)
      (ensures fun h0 r h1 -> h0 == h1 /\ U32.v i <= U32.v r /\ U32.v r <= U32.v hi /\
-        (U32.v r < U32.v hi ==> U32.v r + 2 <= U32.v hi /\ crlf_at (B.as_seq h0 b) (U32.v r)))
+        (U32.v r < U32.v hi ==> U32.v r + 2 <= U32.v hi /\ crlf_at (B.as_seq h0 b) (U32.v r)) /\
+        (forall (j:nat{U32.v i <= j /\ j < U32.v r /\ j + 2 <= U32.v hi}).
+          ~(crlf_at (B.as_seq h0 b) j)))
      (decreases (U32.v hi - U32.v i))
 let rec find_crlf b hi i =
   if U32.lt (U32.sub hi i) 2ul then hi
@@ -296,7 +299,119 @@ val name_is : b:ibuf -> hi:idx b -> lo:idx b -> nlen:U32.t -> lit:lbuf -> l:U32.
 let name_is b hi lo nlen lit l =
   if nlen = l then match_at b hi lo lit l true else false
 
+noextract let grammatical_colon (s:S.seq U8.t) (lo:nat)
+  (hi:nat{lo <= hi /\ hi <= S.length s}) (found:nat{lo <= found /\ found <= hi})
+  (hosts:nat) (before after:U32.t)
+  : Lemma (requires valid_field s lo hi hosts before after /\
+      (found < hi ==> S.index s found == 58uy) /\
+      (forall (p:nat{lo <= p /\ p < found}). S.index s p <> 58uy))
+    (ensures lo < found /\ found < hi /\ field_at_colon s lo found hi hosts before after)
+  = let prove (c:nat{lo < c /\ c < hi})
+      : Lemma (requires field_at_colon s lo c hi hosts before after)
+        (ensures c == found)
+      = if found < c then begin
+          assert (is_tchar (S.index s found));
+          assert_norm (~(is_tchar 58uy))
+        end else if c < found then assert (S.index s c <> 58uy) in
+    FStar.Classical.forall_intro (FStar.Classical.move_requires prove)
+
+noextract let trimmed_value_unique (s:S.seq U8.t) (lo:nat)
+  (hi:nat{lo <= hi /\ hi <= S.length s})
+  (a:nat{lo <= a /\ a <= hi}) (b:nat{a <= b /\ b <= hi})
+  (c:nat{lo <= c /\ c <= hi}) (d:nat{c <= d /\ d <= hi})
+  : Lemma (requires trimmed_value s lo a b hi /\ trimmed_value s lo c d hi)
+    (ensures a == c /\ b == d)
+  = if a < c then assert (is_ows (S.index s a))
+    else if c < a then assert (is_ows (S.index s c))
+    else if b < d then assert (is_ows (S.index s (d - 1)))
+    else if d < b then assert (is_ows (S.index s (b - 1)))
+
+noextract let zero_length_is_trimmed (s:S.seq U8.t) (lo:nat)
+  (hi:nat{lo <= hi /\ hi <= S.length s})
+  (vs:nat{lo <= vs /\ vs <= hi}) (ve:nat{vs <= ve /\ ve <= hi})
+  : Lemma (requires zero_content_length s lo hi /\ trimmed_value s lo vs ve hi)
+    (ensures ve == vs + 1 /\ S.index s vs == 48uy)
+  = let prove (p:nat{lo <= p /\ p < hi})
+      : Lemma (requires ows_between s lo p /\ S.index s p == 48uy /\ ows_between s (p + 1) hi)
+        (ensures vs == p /\ ve == p + 1)
+      = assert (trimmed_value s lo p (p + 1) hi);
+        trimmed_value_unique s lo hi p (p + 1) vs ve in
+    FStar.Classical.forall_intro (FStar.Classical.move_requires prove)
+
+noextract let close_value_matches (s:S.seq U8.t) (lo:nat) (c:nat{lo < c})
+  (hi:nat{c < hi /\ hi <= S.length s}) (before after:U32.t)
+  (vs:nat{c + 1 <= vs /\ vs <= hi}) (ve:nat{vs <= ve /\ ve <= hi})
+  : Lemma (requires field_name s lo c connection_name /\ close_effect s lo c hi before after /\
+      trimmed_value s (c + 1) vs ve hi)
+    (ensures (let found = contains_literal s vs ve (Lit.u8s_of_ascii_string close_word) in
+      (found ==> after == 1ul) /\ (~found ==> after == before)))
+  = let prove (a:nat{c + 1 <= a /\ a <= hi}) (b:nat{a <= b /\ b <= hi})
+      : Lemma (requires trimmed_value s (c + 1) a b hi)
+        (ensures vs == a /\ ve == b)
+      = trimmed_value_unique s (c + 1) hi a b vs ve in
+    let all (a:nat{c + 1 <= a /\ a <= hi}) : Lemma
+      (forall (b:nat{a <= b /\ b <= hi}). trimmed_value s (c + 1) a b hi ==> vs == a /\ ve == b)
+      = FStar.Classical.forall_intro (FStar.Classical.move_requires (prove a)) in
+    FStar.Classical.forall_intro all
+
+noextract let close_effect_unique (s:S.seq U8.t) (lo:nat) (c:nat{lo < c})
+  (hi:nat{c < hi /\ hi <= S.length s}) (before a b:U32.t)
+  : Lemma (requires close_effect s lo c hi before a /\ close_effect s lo c hi before b)
+    (ensures a == b)
+  = let matched () : Lemma (requires field_name s lo c connection_name) (ensures a == b) =
+      let chosen (vs:nat{c + 1 <= vs /\ vs <= hi}) (ve:nat{vs <= ve /\ ve <= hi}) : prop =
+        trimmed_value s (c + 1) vs ve hi /\
+        (let found = contains_literal s vs ve (Lit.u8s_of_ascii_string close_word) in
+         (found ==> a == 1ul) /\ (~found ==> a == before)) in
+      let at (vs:nat{c + 1 <= vs /\ vs <= hi}) (ve:nat{vs <= ve /\ ve <= hi})
+        : Lemma (requires chosen vs ve) (ensures a == b)
+        = close_value_matches s lo c hi before b vs ve in
+      let at_start (vs:nat{c + 1 <= vs /\ vs <= hi})
+        : Lemma (forall (ve:nat{vs <= ve /\ ve <= hi}). chosen vs ve ==> a == b)
+        = FStar.Classical.forall_intro (FStar.Classical.move_requires (at vs)) in
+      FStar.Classical.forall_intro at_start in
+    FStar.Classical.move_requires matched ()
+
+noextract let valid_field_result_unique (s:S.seq U8.t) (lo:nat)
+  (hi:nat{lo <= hi /\ hi <= S.length s}) (n m:nat) (before a b:U32.t)
+  : Lemma (requires valid_field s lo hi n before a /\ valid_field s lo hi m before b)
+    (ensures n == m /\ a == b)
+  = assert_norm (~(is_tchar 58uy));
+    FStar.Classical.exists_elim (n == m /\ a == b) #(c:nat{lo < c /\ c < hi})
+      #(fun c -> field_at_colon s lo c hi n before a) () (fun c ->
+        grammatical_colon s lo hi c m before b;
+        close_effect_unique s lo c hi before a b)
+
+noextract let allowed_field (s:S.seq U8.t) (lo:nat)
+  (hi:nat{lo <= hi /\ hi <= S.length s}) (before:U32.t) : prop =
+  exists (hosts:nat) (close:U32.t). valid_field s lo hi hosts before close
+
+noextract let allowed_field_at_first_colon
+  (s:S.seq U8.t) (lo:nat) (hi:nat{lo <= hi /\ hi <= S.length s})
+  (c:nat{lo <= c /\ c <= hi}) (before:U32.t)
+  : Lemma (requires (c < hi ==> S.index s c == 58uy) /\
+      (forall (p:nat{lo <= p /\ p < c}). S.index s p <> 58uy))
+    (ensures allowed_field s lo hi before ==>
+      lo < c /\ c < hi /\
+      (forall (p:nat{lo <= p /\ p < c}). is_tchar (S.index s p)) /\
+      (forall (p:nat{c < p /\ p < hi}). is_val (S.index s p)) /\
+      ~(field_name s lo c transfer_encoding) /\
+      (field_name s lo c content_length ==> zero_content_length s (c + 1) hi))
+  = let goal = lo < c /\ c < hi /\
+      (forall (p:nat{lo <= p /\ p < c}). is_tchar (S.index s p)) /\
+      (forall (p:nat{c < p /\ p < hi}). is_val (S.index s p)) /\
+      ~(field_name s lo c transfer_encoding) /\
+      (field_name s lo c content_length ==> zero_content_length s (c + 1) hi) in
+    let prove () : Lemma (requires allowed_field s lo hi before) (ensures goal) =
+      FStar.Classical.exists_elim goal #nat
+        #(fun hosts -> exists (close:U32.t). valid_field s lo hi hosts before close) () (fun hosts ->
+          FStar.Classical.exists_elim goal #U32.t
+            #(valid_field s lo hi hosts before) () (fun close ->
+              grammatical_colon s lo hi c hosts before close)) in
+    FStar.Classical.move_requires prove ()
+
 (* validate one header line [lo,hi); records effects in res *)
+#push-options "--split_queries always"
 val do_header : b:ibuf -> lo:idx b -> hi:idx b{U32.v lo <= U32.v hi} -> res:resbuf
   -> Stack unit
      (requires fun h -> B.live h b /\ B.live h res /\ B.disjoint b res /\ U32.v (B.get h res 6) < 100)
@@ -306,13 +421,19 @@ val do_header : b:ibuf -> lo:idx b -> hi:idx b{U32.v lo <= U32.v hi} -> res:resb
        (B.get h1 res 7 == 0ul ==> B.get h0 res 7 == 0ul /\
          valid_field (B.as_seq h0 b) (U32.v lo) (U32.v hi)
            (U32.v (B.get h1 res 6) - U32.v (B.get h0 res 6))
-           (B.get h0 res 5) (B.get h1 res 5)))
+           (B.get h0 res 5) (B.get h1 res 5)) /\
+       (allowed_field (B.as_seq h0 b) (U32.v lo) (U32.v hi) (B.get h0 res 5) ==>
+         B.get h1 res 7 == B.get h0 res 7))
 let do_header b lo hi res =
   let start = get () in
   let c = find_byte b hi lo 58uy in   (* ':' *)
-  if c = hi || c = lo then B.upd res 7ul 1ul
-  else if not (all_tchar b c lo) then B.upd res 7ul 1ul
-  else if not (all_val b hi (U32.add c 1ul)) then B.upd res 7ul 1ul
+  let s () : GTot (S.seq U8.t) = B.as_seq start b in
+  let before () : GTot U32.t = B.get start res 5 in
+  let allowed () : prop = allowed_field (s ()) (U32.v lo) (U32.v hi) (before ()) in
+  allowed_field_at_first_colon (s ()) (U32.v lo) (U32.v hi) (U32.v c) (before ());
+  if c = hi || c = lo then (assert (~(allowed ())); B.upd res 7ul 1ul)
+  else if not (all_tchar b c lo) then (assert (~(allowed ())); B.upd res 7ul 1ul)
+  else if not (all_val b hi (U32.add c 1ul)) then (assert (~(allowed ())); B.upd res 7ul 1ul)
   else begin
     let nlen = U32.sub c lo in
     let vs = skip_ws b hi (U32.add c 1ul) in
@@ -322,6 +443,11 @@ let do_header b lo hi res =
     assert_norm (List.Tot.length (String.list_of_string host_name) == 4);
     assert_norm (List.Tot.length (String.list_of_string connection_name) == 10);
     if name_is b hi lo nlen l1 n1 then begin
+      let grammar_has_zero ()
+        : Lemma (requires zero_content_length (s ()) (U32.v c + 1) (U32.v hi))
+          (ensures U32.v ve == U32.v vs + 1 /\ S.index (s ()) (U32.v vs) == 48uy)
+        = zero_length_is_trimmed (s ()) (U32.v c + 1) (U32.v hi) (U32.v vs) (U32.v ve) in
+      FStar.Classical.move_requires grammar_has_zero ();
       (* only "0" accepted: no request bodies *)
       if U32.sub ve vs = 1ul then begin
         let d = B.index b vs in
@@ -331,11 +457,11 @@ let do_header b lo hi res =
           assert (~(field_name (B.as_seq h b) (U32.v lo) (U32.v c) transfer_encoding));
           assert (field_at_colon (B.as_seq h b) (U32.v lo) (U32.v c) (U32.v hi) 0 (B.get start res 5) (B.get start res 5));
           assert (valid_field (B.as_seq h b) (U32.v lo) (U32.v hi) 0 (B.get start res 5) (B.get start res 5))
-        end else B.upd res 7ul 1ul
-      end else B.upd res 7ul 1ul
+        end else (assert (~(allowed ())); B.upd res 7ul 1ul)
+      end else (assert (~(allowed ())); B.upd res 7ul 1ul)
     end else begin
       let l2, n2 = LowStar.Literal.buf_len_of_literal "transfer-encoding" in
-      if name_is b hi lo nlen l2 n2 then B.upd res 7ul 1ul
+      if name_is b hi lo nlen l2 n2 then (assert (~(allowed ())); B.upd res 7ul 1ul)
       else begin
         let h = get () in
         assert (~(field_name (B.as_seq h b) (U32.v lo) (U32.v c) transfer_encoding));
@@ -365,6 +491,7 @@ let do_header b lo hi res =
       end
     end
   end
+#pop-options
 
 (* Iterate over [pos, hend+2), where hend points to the final CRLFCRLF.
    Each step uses one unit of fuel and adds at most one Host to the count. *)
