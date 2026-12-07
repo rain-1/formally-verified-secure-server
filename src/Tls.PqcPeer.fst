@@ -78,6 +78,21 @@ private noextract let make_model (suite:Trace.negotiated_suite) (client:client_h
     Trace.server_application = Spec.derive_secret master (Spec.lit_bytes "s ap traffic") transcript_hash;
   }
 
+private noextract let server_model_from_state (after:state_bytes) (messages:transcript) (wire:Spec.bytes)
+  : GTot (option Trace.handshake_model) =
+  let suite = S.index after (U32.v o_suite) in
+  if suite = 1uy || suite = 3uy then
+    Some {
+      Trace.suite = suite;
+      Trace.server_wire = wire;
+      Trace.server_transcript = messages;
+      Trace.client_handshake = S.slice after 8 40;
+      Trace.client_application = S.slice after 248 280;
+      Trace.server_application = Spec.derive_secret (S.slice after 72 104) (Spec.lit_bytes "s ap traffic")
+        (Spec.sha256 messages);
+    }
+  else None
+
 private noextract let server_handshake_secret (shared:Hybrid.bytes 64) (incoming:transcript) : Hybrid.bytes 32 =
   Spec.derive_secret (Spec.handshake_secret shared) (Spec.lit_bytes "s hs traffic") (Spec.sha256 incoming)
 
@@ -137,11 +152,15 @@ private let state_matches_model (after:state_bytes) (suite:Trace.negotiated_suit
       (requires S.index keyed (U32.v o_suite) == suite /\
         Kdf.handshake_schedule keyed shared (S.append client hello) /\
         Server.completed_flight keyed after (S.append client hello) messages alpn chain key random encrypted)
-      (ensures Trace.waiting_for_finished after (make_model suite client hello messages wire shared) /\
-        open_server_transcript suite client hello shared encrypted == Some messages) =
+      (ensures (let model = make_model suite client hello messages wire shared in
+        Trace.waiting_for_finished after model /\ server_model_from_state after messages wire == Some model /\
+        open_server_transcript suite client hello shared encrypted == Some messages /\
+        Some? (Spec.P256.secret_to_public (Spec.lift key)))) =
   let both = S.append client hello in
   let model = make_model suite client hello messages wire shared in
-  let goal = Trace.waiting_for_finished after model /\ open_server_transcript suite client hello shared encrypted == Some messages in
+  let goal = Trace.waiting_for_finished after model /\ server_model_from_state after messages wire == Some model /\
+    open_server_transcript suite client hello shared encrypted == Some messages /\
+    Some? (Spec.P256.secret_to_public (Spec.lift key)) in
   reveal_opaque (`%Kdf.handshake_schedule) (Kdf.handshake_schedule keyed shared both);
   reveal_opaque (`%Server.completed_flight) (Server.completed_flight keyed after both messages alpn chain key random encrypted);
   FStar.Classical.exists_elim goal
@@ -149,15 +168,54 @@ private let state_matches_model (after:state_bytes) (suite:Trace.negotiated_suit
     #(fun p -> Server.flight_result keyed after both messages alpn chain key random p encrypted) ()
     (fun plain ->
       opens_flight_record keyed after suite client hello shared messages alpn chain key random plain encrypted;
+      reveal_opaque (`%Spec.matches_server_flight)
+        (Spec.matches_server_flight both (S.slice keyed 40 72) alpn chain key random plain);
+      Trace.signed_flight_has_signer both alpn chain key random;
       let key_len = if suite = 1uy then 16 else 32 in
       S.slice_slice keyed 8 104 0 32;
       S.slice_slice after 8 104 0 32;
+      S.slice_slice keyed 8 104 64 96;
+      S.slice_slice after 8 104 64 96;
       S.slice_slice keyed 136 188 0 key_len;
       S.slice_slice after 136 188 0 key_len;
       S.slice_slice keyed 136 188 32 44;
       S.slice_slice after 136 188 32 44;
       S.slice_slice keyed 136 188 44 52;
       S.slice_slice after 136 188 44 52)
+
+(* A completed native flight supplies the server's epoch even without a
+   peer model. The state and transcript equal the hybrid key schedule. *)
+noextract let completed_server_model (after:state_bytes) (aes:bool) (client:client_hello)
+    (random:Hybrid.bytes 128) (chain:certificate_chain) (key:Hybrid.bytes 32)
+    (messages:transcript) (wire:Spec.bytes{
+      Pqc.completed_hybrid_flight after aes client random chain key messages wire})
+  : GTot (model:Trace.handshake_model{
+      Trace.waiting_for_finished after model /\ model.Trace.server_wire == wire /\
+      model.Trace.server_transcript == messages /\ (model.Trace.suite == 1uy ==> aes) /\
+      Some? (Spec.P256.secret_to_public (Spec.lift key))}) =
+  let matching (model:Trace.handshake_model) : prop =
+    server_model_from_state after messages wire == Some model /\ Trace.waiting_for_finished after model /\
+    (model.Trace.suite == 1uy ==> aes) /\ Some? (Spec.P256.secret_to_public (Spec.lift key)) in
+  let goal = exists (model:Trace.handshake_model). matching model in
+  reveal_opaque (`%Pqc.completed_hybrid_flight)
+    (Pqc.completed_hybrid_flight after aes client random chain key messages wire);
+  FStar.Classical.exists_elim goal #Pqc.flight_material
+    #(fun m -> exists (alpn:bool). Pqc.flight_matches after aes alpn client random chain key messages wire m) ()
+    (fun m -> FStar.Classical.exists_elim goal #bool
+      #(fun alpn -> Pqc.flight_matches after aes alpn client random chain key messages wire m) ()
+      (fun alpn ->
+        let suite = S.index m.keyed (U32.v o_suite) in
+        let body = S.slice client 4 (S.length client) in
+        Hello.select_enabled_suite body aes;
+        assert (suite == 1uy \/ suite == 3uy);
+        let hello = Spec.server_hello_for_group (S.slice random 0 32) m.session_id (4864 + U8.v suite) 4588 m.server_share in
+        let prefix = Spec.server_hello_records hello (S.length m.session_id > 0) in
+        let encrypted = S.slice wire (S.length prefix) (S.length wire) in
+        state_matches_model after suite client hello messages wire encrypted alpn chain key
+          (S.slice random 0 96) m.shared_secret m.keyed;
+        FStar.Classical.exists_intro matching (make_model suite client hello messages wire m.shared_secret)));
+  let Some model = server_model_from_state after messages wire in
+  model
 
 (* The peer's key schedule reads the wire ServerHello and the transcript it
    opens and checks using the resulting server handshake traffic secret. *)

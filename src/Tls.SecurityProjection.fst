@@ -1,6 +1,7 @@
 module Tls.SecurityProjection
 
 module Accept = Tls.AcceptWake
+module Abi = Tls.ReceiveAbi
 module App = Tls.ApplicationDriver
 module AppBytes = Tls.ApplicationBytes
 module B = LowStar.Buffer
@@ -10,6 +11,7 @@ module Gate = Tls.ReceiveGateEpoch
 module Hs = Tls.HandshakeDriver
 module HsBytes = Tls.HandshakeBytes
 module HsWake = Tls.HandshakeWake
+module Hybrid = Tls.PqcReceive
 module List = FStar.List.Tot
 module Reactor = Tls.Reactor
 module Seq = FStar.Seq
@@ -145,6 +147,21 @@ private noextract let project_protocol_action (aes:bool) (id:pos)
       let (| derived, exchange |) = project_reported_server_flight pre post state transcript chain key rng wire out res length in
       assert (model == derived);
       (| WaitingForFinished #model #(B.as_seq post state) exchange, Some (ServerFlightSealed id exchange) |)
+  | Epoch.HybridFirstFlight call model ->
+      let derived = Hybrid.server_flight_model call in
+      assert (derived == model);
+      let signing_key = B.as_seq call.Abi.before call.Abi.key in
+      let Some public = Spec.P256.secret_to_public (Spec.lift signing_key) in
+      Tls.Credentials.lift_unlift public;
+      let exchange : handshake = {
+        client_hello = Hybrid.received_client_hello call;
+        server_transcript = model.server_transcript;
+        server_flight = model.server_wire;
+        suite = model.suite;
+        server_key = Spec.unlift public;
+      } in
+      (| WaitingForFinished #model #(B.as_seq call.Abi.after call.Abi.state) exchange,
+         Some (ServerFlightSealed id exchange) |)
   | Epoch.WaitingFrame model native _ ->
       let WaitingForFinished exchange = session_before in
       (| WaitingForFinished #model #native exchange, None |)

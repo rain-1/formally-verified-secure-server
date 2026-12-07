@@ -1,6 +1,7 @@
 module Tls.HandshakeReceiveEpoch
 
 module Accept = Tls.AcceptWake
+module Abi = Tls.ReceiveAbi
 module B = LowStar.Buffer
 module Driver = Tls.DriverProgress
 module Epoch = Tls.ConnectionEpoch
@@ -10,6 +11,7 @@ module HS = FStar.HyperStack
 module Hs = Tls.HandshakeDriver
 module HsBytes = Tls.HandshakeBytes
 module HsWake = Tls.HandshakeWake
+module Hybrid = Tls.PqcReceive
 module Native = Tls.NativeReceive
 module Poll = Tls.ReactorPoll
 module Prefix = Tls.RecordPrefix
@@ -23,6 +25,59 @@ open Tls.State
 open Tls.Util
 
 #set-options "--fuel 2 --ifuel 1 --split_queries always --z3rlimit 450"
+
+(* The caller has already matched the receive callback and the native
+   buffers, including any fallback close. Classify its handshake epoch. *)
+noextract let certify_hybrid_input (aes:bool) (#now:nat) (#before:Reactor.state)
+    (prior:Reactor.observations now before{Reactor.receive_gate_open prior})
+    (#after:Reactor.state) (step:Reactor.transition now before after)
+    (input:Abi.input_call{input.Abi.mode == Abi.HybridHello /\
+      B.as_seq input.Abi.before input.Abi.wire == Reactor.pending_wire prior})
+    (expected:state_bytes)
+  : GTot (option (final:Epoch.epoch & Epoch.step_report aes prior now step (Epoch.Initial expected) final)) =
+  let _ = input.Abi.checked in
+  let pre = input.Abi.before in
+  let post = input.Abi.after in
+  let state = input.Abi.state in
+  let res = input.Abi.result in
+  let actual = B.as_seq pre state in
+  let consumed = U32.v (B.get post res 0) in
+  let emitted = U32.v (B.get post res 1) in
+  let status = B.get post res 3 in
+  match step with
+  | Reactor.HandshakeStep (Hs.TlsResult report _) next data ->
+      if not (S.eq expected actual) then None
+      else (
+        S.lemma_eq_elim expected actual;
+        match report with
+        | Hs.ServerFlight count queued suite ->
+            if status = 0ul && consumed > 0 then (
+              let hello : Hybrid.successful_hello = input in
+              let model = Hybrid.server_flight_model hello in
+              if count = consumed && queued = S.length model.Trace.server_wire &&
+                 suite = model.Trace.suite && next.position <> Hs.Application &&
+                 S.eq data model.Trace.server_wire then (
+                S.lemma_eq_elim data model.Trace.server_wire;
+                Some (| Epoch.Waiting model (B.as_seq post state), Epoch.HybridFirstFlight hello model |)
+              ) else None
+            ) else None
+        | Hs.NeedMore ->
+            if consumed = 0 then
+              Some (| Epoch.Initial (B.as_seq post state), Epoch.IncompleteHello pre post state res |)
+            else None
+        | Hs.TerminalInput _ _ | Hs.ShutdownOutputFailed _ ->
+            let terminal =
+              match report with
+              | Hs.TerminalInput used queued -> used = consumed && (status = 1ul && queued = emitted || status = 2ul)
+              | Hs.ShutdownOutputFailed used -> used = consumed && status = 2ul && emitted = 0
+              | _ -> false in
+            if terminal && next.position <> Hs.Application then (
+              assert (phase_at pre state == 0uy);
+              let gate : Gate.gate_effect prior now step (Some expected) = Gate.StoppedByInput pre post state res false in
+              Some (| Epoch.HandshakeStopped None, Epoch.StopHandshake (Epoch.Initial expected) () gate |)
+            ) else None
+        | _ -> None)
+  | _ -> None
 
 noextract let handshake_snapshot (stage:Epoch.epoch) (native:state_bytes) : prop =
   match stage with

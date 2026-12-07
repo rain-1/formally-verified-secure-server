@@ -1,12 +1,14 @@
 module Tls.ConnectionEpoch
 
 module Accept = Tls.AcceptWake
+module Abi = Tls.ReceiveAbi
 module AppWake = Tls.WakeEpoch
 module B = LowStar.Buffer
 module Gate = Tls.ReceiveGateEpoch
 module HS = FStar.HyperStack
 module Hs = Tls.HandshakeDriver
 module HsWake = Tls.HandshakeWake
+module Hybrid = Tls.PqcReceive
 module Reactor = Tls.Reactor
 module Receive = Tls.ReceiveHistory
 module S = FStar.Seq
@@ -109,6 +111,12 @@ noextract noeq type step_report (aes:bool) (#start:nat) (#before:Reactor.state)
       model:Trace.handshake_model{Trace.modeled_handshake (S.slice (B.as_seq before_call wire) 5 (5 + length)) aes
         (B.as_seq before_call chain) (B.as_seq before_call key) (B.as_seq before_call rnd) == Some model} ->
       step_report aes prior at step (Initial (B.as_seq before_call st)) (Waiting model (B.as_seq after_call st))
+  | HybridFirstFlight :
+      call:Hybrid.successful_hello{B.as_seq call.Abi.before call.Abi.wire == Reactor.pending_wire prior} ->
+      model:Trace.handshake_model{model == Hybrid.server_flight_model call /\
+        Accept.is_reported_flight step (U32.v (B.get call.Abi.after call.Abi.result 0)) model.suite model.server_wire} ->
+      step_report aes prior at step (Initial (B.as_seq call.Abi.before call.Abi.state))
+        (Waiting model (B.as_seq call.Abi.after call.Abi.state))
   | WaitingFrame :
       model:Trace.handshake_model -> native:state_bytes ->
       checked:unit{HsWake.frames_waiting_step step /\
@@ -159,6 +167,17 @@ noextract let check_step (aes:bool) (#start:nat) (#before:Reactor.state)
         chain key rnd wire out res length step in
       assert (selected == model);
       AfterFlight model (B.as_seq after_call st)
+  | HybridFirstFlight call model ->
+      let BeforeFlight previous = state in
+      Accept.initial_history_keeps_state aes previous;
+      let derived = Hybrid.server_flight_model call in
+      assert (derived == model);
+      (match step with
+       | Reactor.HandshakeStep (Hs.TlsResult (Hs.ServerFlight consumed emitted suite) registered_ok) next data ->
+           let Reactor.HandshakeHistory _ recorded = prior in
+           Tls.HandshakeBytes.first_flight_is_exact_staged_output recorded at consumed emitted suite registered_ok next data;
+           AfterFlight model (B.as_seq call.Abi.after call.Abi.state)
+       | _ -> assert False; FStar.Pervasives.false_elim ())
   | WaitingFrame model native _ ->
       let AfterFlight _ _ = state in
       HsWake.frame_waiting_step model prior at step native;
@@ -202,7 +221,7 @@ noextract let receive_effect (aes:bool) (#start:nat) (#before:Reactor.state)
   match report with
   | ApplicationStep _ _ _ _ gate -> gate
   | StopHandshake _ _ gate -> gate
-  | InitialFrame _ _ | IncompleteHello _ _ _ _ | FirstFlight _ _ _ _ _ _ _ _ _ _ _ _
+  | InitialFrame _ _ | IncompleteHello _ _ _ _ | FirstFlight _ _ _ _ _ _ _ _ _ _ _ _ | HybridFirstFlight _ _
   | WaitingFrame _ _ _ | WaitingInput _ _ _ _ _ | Finished _ _ _ _ _ _ | StoppedTransport _ _ ->
       Gate.Unchanged ()
 

@@ -7,7 +7,6 @@ module Operation = Tls.ActionEpoch
 module List = FStar.List.Tot
 module Loop = Tls.ServerLoop
 module Abi = Tls.ReceiveAbi
-module Native = Tls.NativeReceive
 module Poll = Tls.ReactorPoll
 module PollEpoch = Tls.PollEpoch
 module Reactor = Tls.Reactor
@@ -581,7 +580,7 @@ noextract let observers_from_captures (aes:bool) (captures:captured_calls)
           match captured with
           | Some (CapturedReceive call) ->
               if sample.input_phase = live.native_phase && Operation.receive_callback_matches live.wire live.request sample call
-              then Native.classical_receive call
+              then Some call
               else None
           | _ -> None);
         seal = (fun _ _ _ -> match captured with | Some (CapturedSeal call) -> Some call | _ -> None);

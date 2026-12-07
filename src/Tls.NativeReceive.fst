@@ -419,8 +419,8 @@ noextract noeq type measured_receive_call = {
           (B.as_seq closed input.input_output) (U32.v n) closed};
 }
 
-(* Classical reactor refinement consumes a receipt from the shared native ABI.
-   Hybrid phase 0 has its own flight relation and needs a hybrid reactor epoch. *)
+(* Project ordinary record dispatch into the classical receive proof.
+   The hybrid first flight enters the reactor through its own certificate. *)
 noextract let classical_receive (captured:Abi.receive_call) : GTot (option measured_receive_call) =
   let input = captured.input in
   match input.mode with

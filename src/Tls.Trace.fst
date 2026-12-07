@@ -122,7 +122,7 @@ noextract let modeled_handshake (client:Spec.bytes{4 <= S.length client /\ S.len
         model_flight client rnd (H.client_extensions body).http11 chain key material (U8.uint_to_t suite)
 
 #push-options "--fuel 4 --split_queries always --z3rlimit 350"
-private let signed_flight_has_signer (hello:Spec.bytes{S.length hello <= 20480})
+let signed_flight_has_signer (hello:Spec.bytes{S.length hello <= 20480})
     (alpn:bool) (chain:Spec.bytes{S.length chain <= 12000}) (key:traffic_secret)
     (rnd:Spec.bytes{S.length rnd = 96})
   : Lemma (requires Some? (Spec.flight_signature hello alpn chain key rnd))

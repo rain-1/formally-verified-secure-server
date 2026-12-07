@@ -25,6 +25,19 @@ noextract let received_client_hello (call:successful_hello) : GTot Peer.client_h
 noextract let emitted_server_flight (call:successful_hello) : GTot Spec.bytes =
   S.slice (B.as_seq call.Abi.after call.Abi.output) 0 (U32.v (B.get call.Abi.after call.Abi.result 1))
 
+noextract let server_flight_model (call:successful_hello)
+  : GTot (model:Trace.handshake_model{
+      Trace.waiting_for_finished (B.as_seq call.Abi.after call.Abi.state) model /\
+      model.Trace.server_wire == emitted_server_flight call /\
+      model.Trace.server_transcript == transcript call.Abi.after call.Abi.state call.Abi.transcript_buffer /\
+      (model.Trace.suite == 1uy ==> B.get call.Abi.before call.Abi.state (U32.v o_aesok) == 1uy) /\
+      Some? (Spec.P256.secret_to_public (Spec.lift (B.as_seq call.Abi.before call.Abi.key)))}) =
+  Peer.completed_server_model (B.as_seq call.Abi.after call.Abi.state)
+    (B.get call.Abi.before call.Abi.state (U32.v o_aesok) = 1uy)
+    (received_client_hello call) (B.as_seq call.Abi.before call.Abi.entropy)
+    (B.as_seq call.Abi.before call.Abi.chain) (B.as_seq call.Abi.before call.Abi.key)
+    (transcript call.Abi.after call.Abi.state call.Abi.transcript_buffer) (emitted_server_flight call)
+
 noextract let accepted_finished (hello:successful_hello) (finished:Abi.input_call) : prop =
   finished.Abi.state == hello.Abi.state /\ finished.Abi.transcript_buffer == hello.Abi.transcript_buffer /\
   B.as_seq finished.Abi.before finished.Abi.state == B.as_seq hello.Abi.after hello.Abi.state /\
@@ -47,6 +60,18 @@ private let received_finished_record (call:Abi.input_call)
       assert (Abi.classical_input_result call.Abi.before call.Abi.after call.Abi.state
         call.Abi.transcript_buffer call.Abi.chain call.Abi.key call.Abi.entropy
         call.Abi.wire call.Abi.output app call.Abi.result)
+
+let hybrid_finished_establishes_server (hello:successful_hello) (finished:Abi.input_call)
+  : Lemma (requires accepted_finished hello finished)
+      (ensures (let model = server_flight_model hello in
+        Trace.modeled_client_finished model (B.as_seq finished.Abi.before finished.Abi.wire) /\
+        Trace.application_epochs (B.as_seq finished.Abi.after finished.Abi.state) model
+          Seq.sequence_zero Seq.sequence_zero)) =
+  let model = server_flight_model hello in
+  received_finished_record finished;
+  Trace.accepted_finished_matches_model finished.Abi.before finished.Abi.after finished.Abi.state model
+    (B.as_seq finished.Abi.before finished.Abi.wire) finished.Abi.result;
+  Trace.initial_application_epochs (B.as_seq finished.Abi.after finished.Abi.state) model
 
 (* Compose receipts for the two native calls without consulting mutable buffers
    after the snapshots were taken. Input after the Finished record may remain pending. *)

@@ -1066,7 +1066,7 @@ noextract let phase0_callback_matches (wire request:Seq.seq U8.t)
   sample.input_phase = 0 && receive_callback_matches wire request sample captured
 
 noextract type observe_receive_call =
-  State.state_bytes -> Snapshot.iteration -> receive_callback -> GTot (option Native.measured_receive_call)
+  State.state_bytes -> Snapshot.iteration -> receive_callback -> GTot (option Abi.receive_call)
 
 #push-options "--z3rlimit 600"
 private noextract let certify_captured_receive (aes:bool) (measure:observe_receive_call) (#now:nat)
@@ -1104,7 +1104,26 @@ private noextract let certify_captured_receive (aes:bool) (measure:observe_recei
        | Some expected_state ->
            (match measure expected_state live sample with
             | None -> None
-            | Some captured ->
+            | Some receipt ->
+              (match Native.classical_receive receipt with
+               | None ->
+                   (match stage with
+                    | Epoch.Initial expected ->
+                        let input = receipt.Abi.input in
+                        let wire = B.as_seq input.Abi.before input.Abi.wire in
+                        if Abi.HybridHello? input.Abi.mode && Seq.eq wire live.wire &&
+                           receive_callback_matches live.wire live.request sample receipt then (
+                          Seq.lemma_eq_elim wire live.wire;
+                          Reactor.selected_receive_has_open_gate prior;
+                          let (| _, next, step, _ |) = Poll.apply_observed_receive before prior live now report in
+                          (match HsReceive.certify_hybrid_input aes prior step input expected with
+                           | Some (| final, certificate |) ->
+                               native_receive_for_callback aes before prior live completed sample report
+                                 (| next, step |) #stage #final certificate
+                           | None -> None)
+                        ) else None
+                    | _ -> None)
+               | Some captured ->
                 let input = captured.input in
                 let _ = input.input_checked in
                 let old = input.input_before in
@@ -1163,7 +1182,7 @@ private noextract let certify_captured_receive (aes:bool) (measure:observe_recei
                                    native_receive_for_callback aes before prior live completed sample report
                                      (| Reactor.Established next, step |) #stage #(Epoch.Application model native) certificate
                                  else None)
-                       | _ -> None))))
+                       | _ -> None)))))
 #pop-options
 
 noextract noeq type certified_operation (aes:bool) (#now:nat) (#before:Reactor.state)
