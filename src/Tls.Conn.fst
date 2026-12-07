@@ -958,6 +958,16 @@ let input st tr chain clen pkey rnd inp inlen out app appcap res =
   end
 #pop-options
 
+noextract let successful_application_seal (before after:HS.mem) (st:stb)
+    (plain:ibuf{B.length plain <= 16384}) (out:ibuf{B.length out >= B.length plain + 22})
+    (written:nat) : prop =
+  let old = B.as_seq before st in
+  let state = B.as_seq after st in
+  written == B.length plain + 22 /\ write_record_ready old /\
+  state_preserved_except old state 232 240 /\
+  incremented_prefix (S.slice old 232 240) (S.slice state 232 240) 8 /\
+  S.slice (B.as_seq after out) 0 written == outgoing_record before st 23uy (B.as_seq before plain)
+
 (* Protect application data (plen <= 16384). Returns zero if the write
    budget is exhausted or the selected encryption backend is unavailable. *)
 val seal_app : st:stb -> plain:ibuf -> plen:U32.t{U32.v plen = B.length plain /\ U32.v plen <= 16384}

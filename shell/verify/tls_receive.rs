@@ -89,6 +89,7 @@ fn receive_action_observes_the_committed_spans() {
         chain: Vec::new(),
         key: Box::new(Secret([0; 32])),
         aes_ok: kani::any(),
+        hybrid_required: false,
     };
     let mut state = Secret([0; STATE_LEN]);
     let state_offset: usize = kani::any();

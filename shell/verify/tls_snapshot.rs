@@ -70,6 +70,7 @@ fn guarded_snapshot_uses_the_same_live_spans_and_reply() {
         chain: Vec::new(),
         key: Box::new(Secret([0; 32])),
         aes_ok: kani::any(),
+        hybrid_required: false,
     };
     let phase: u8 = kani::any();
     let suite: u8 = kani::any();

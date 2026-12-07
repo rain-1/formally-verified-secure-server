@@ -761,12 +761,7 @@ noextract let sent_application (before after:HS.mem) (st:stb)
 noextract let successful_application_seal (before after:HS.mem) (st:stb)
     (reply:ibuf{B.length reply <= 16384}) (out:ibuf{B.length out >= B.length reply + 22})
     (written:nat) : prop =
-  let old = B.as_seq before st in
-  let state = B.as_seq after st in
-  written == B.length reply + 22 /\ write_record_ready old /\
-  state_preserved_except old state 232 240 /\
-  incremented_prefix (server_sequence old) (server_sequence state) 8 /\
-  S.slice (B.as_seq after out) 0 written == outgoing_record before st 23uy (B.as_seq before reply)
+  Tls.Conn.successful_application_seal before after st reply out written
 
 #push-options "--split_queries always --z3rlimit 500"
 let accepted_application_seal_matches_model (before after:HS.mem) (st:stb)

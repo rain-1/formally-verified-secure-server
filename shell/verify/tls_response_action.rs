@@ -40,7 +40,7 @@ unsafe extern "C" fn seal(state: *mut u8, plaintext: *const u8, length: u32, wir
 #[kani::proof]
 #[kani::unwind(2)]
 #[kani::stub(crate::core::Lib_Memzero0_memzero0, crate::core::model_wipe)]
-#[kani::stub(crate::core::Tls_Conn_seal_app, seal)]
+#[kani::stub(crate::core::Tls_ReceiveAbi_seal_app, seal)]
 fn seal_action_observes_the_exact_staged_plaintext_and_queue() {
     let body: [u8; 8] = kani::any();
     let header: [u8; 8] = kani::any();
@@ -56,6 +56,7 @@ fn seal_action_observes_the_exact_staged_plaintext_and_queue() {
         chain: Vec::new(),
         key: Box::new(Secret([0; 32])),
         aes_ok: kani::any(),
+        hybrid_required: false,
     };
     let mut state = Secret([0; STATE_LEN]);
     state.0[0] = 2;
@@ -225,6 +226,7 @@ fn retirement_action_reports_its_exact_close_result() {
         chain: Vec::new(),
         key: Box::new(Secret([0; 32])),
         aes_ok: kani::any(),
+        hybrid_required: false,
     };
     let mut state = Secret([0; STATE_LEN]);
     state.0[0] = 2;

@@ -8,6 +8,7 @@ module Conn = Tls.Conn
 module HS = FStar.HyperStack
 module Pqc = Tls.PqcServer
 module S = FStar.Seq
+module U8 = FStar.UInt8
 module U32 = FStar.UInt32
 
 #set-options "--fuel 2 --ifuel 1 --z3rlimit 400 --split_queries always"
@@ -161,6 +162,51 @@ let input_hello st tr chain clen key rnd wire wire_len out res =
     FStar.Classical.exists_intro (fun c -> captures_input c HybridHello before after st tr chain key rnd wire out res) call in
   capture ()
 
+noextract noeq type seal_call = {
+  seal_before: HS.mem;
+  seal_after: HS.mem;
+  seal_state: st:stb{B.live seal_before st /\ B.live seal_after st};
+  seal_plain: plain:ibuf{B.live seal_before plain /\ B.length plain <= 16384};
+  seal_out: out:ibuf{B.live seal_after out /\ B.length out >= B.length seal_plain + 22};
+  seal_word: n:U32.t{Conn.successful_application_seal seal_before seal_after
+    seal_state seal_plain seal_out (U32.v n)};
+}
+
+noextract let captures_seal (call:seal_call) (before after:HS.mem) (st:stb)
+    (plain out:ibuf) (word:U32.t) : prop =
+  call.seal_before == before /\ call.seal_after == after /\ call.seal_state == st /\
+  call.seal_plain == plain /\ call.seal_out == out /\ call.seal_word == word
+
+noextract let seal_call_bytes (call:seal_call)
+  : GTot (bytes:S.seq U8.t{S.length bytes == U32.v call.seal_word}) =
+  let output = B.as_seq call.seal_after call.seal_out in
+  S.lemma_len_slice output 0 (U32.v call.seal_word);
+  S.slice output 0 (U32.v call.seal_word)
+
+val seal_app : st:stb -> plain:ibuf -> len:U32.t{U32.v len == B.length plain /\ U32.v len <= 16384}
+  -> out:ibuf{B.length out >= U32.v len + 22}
+  -> Stack U32.t
+    (requires fun h -> B.live h st /\ B.live h plain /\ B.live h out /\
+      B.disjoint st plain /\ B.disjoint st out /\ B.disjoint plain out)
+    (ensures fun before word after ->
+      B.modifies (B.loc_union (B.loc_buffer out) (B.loc_buffer st)) before after /\
+      (word <> 0ul <==> write_record_ready (B.as_seq before st)) /\
+      (if word = 0ul then B.as_seq after st == B.as_seq before st
+       else exists (call:seal_call). captures_seal call before after st plain out word))
+
+let seal_app st plain len out =
+  let before = get () in
+  let word = Conn.seal_app st plain len out in
+  let after = get () in
+  let capture () : Lemma
+    (requires word <> 0ul)
+    (ensures exists (call:seal_call). captures_seal call before after st plain out word) =
+    let call : seal_call = {seal_before = before; seal_after = after; seal_state = st;
+      seal_plain = plain; seal_out = out; seal_word = word} in
+    FStar.Classical.exists_intro (fun c -> captures_seal c before after st plain out word) call in
+  FStar.Classical.move_requires capture ();
+  word
+
 noextract noeq type close_call = {
   close_before: HS.mem;
   close_after: HS.mem;
@@ -173,6 +219,12 @@ noextract noeq type close_call = {
 noextract let captures_close (call:close_call) (before after:HS.mem) (st:stb) (out:ibuf) (word:U32.t) : prop =
   call.close_before == before /\ call.close_after == after /\ call.close_state == st /\
   call.close_output == out /\ call.close_word == word
+
+noextract let close_call_bytes (call:close_call)
+  : GTot (bytes:S.seq U8.t{S.length bytes == U32.v call.close_word}) =
+  let output = B.as_seq call.close_after call.close_output in
+  S.lemma_len_slice output 0 (U32.v call.close_word);
+  S.slice output 0 (U32.v call.close_word)
 
 val close_notify : st:stb -> out:ibuf{B.length out >= 24}
   -> Stack U32.t

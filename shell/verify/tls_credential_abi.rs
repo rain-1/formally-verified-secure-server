@@ -877,7 +877,7 @@ mod deployed {
     #[kani::stub(aes_backend_available, model_backend)]
     #[kani::stub(Lib_Memzero0_memzero0, model_wipe)]
     #[kani::stub(Tls_Conn_init, model_init)]
-    #[kani::stub(Tls_Conn_seal_app, model_seal)]
+    #[kani::stub(Tls_ReceiveAbi_seal_app, model_seal)]
     #[kani::stub(Tls_ReceiveAbi_close_notify, model_close)]
     fn output_wrappers_pass_exact_spans_and_check_reported_lengths() {
         let chain = vec![0; 33];

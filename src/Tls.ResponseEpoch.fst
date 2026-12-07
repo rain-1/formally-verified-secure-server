@@ -3,7 +3,6 @@ module Tls.ResponseEpoch
 module App = Tls.ApplicationDriver
 module B = LowStar.Buffer
 module Chunks = Tls.ResponseChunk
-module Conn = Tls.Conn
 module Driver = Tls.DriverProgress
 module Epoch = Tls.ConnectionEpoch
 module Gate = Tls.ReceiveGateEpoch
@@ -23,93 +22,6 @@ open Tls.State
 open Tls.Util
 
 #set-options "--fuel 2 --ifuel 1 --split_queries always --z3rlimit 400"
-
-noextract noeq type measured_seal_call = {
-  seal_before: HS.mem;
-  seal_after: HS.mem;
-  seal_state: st:stb{B.live seal_before st /\ B.live seal_after st};
-  seal_plain: plain:ibuf{B.live seal_before plain /\ B.length plain <= 16384};
-  seal_out: out:ibuf{B.live seal_after out /\ B.length out >= B.length seal_plain + 22};
-  seal_word: n:U32.t{Trace.successful_application_seal seal_before seal_after
-    seal_state seal_plain seal_out (U32.v n)};
-}
-
-noextract let seal_call_bytes (call:measured_seal_call)
-  : GTot (bytes:Tls.Spec.bytes{S.length bytes == U32.v call.seal_word}) =
-  let output = B.as_seq call.seal_after call.seal_out in
-  S.lemma_len_slice output 0 (U32.v call.seal_word);
-  S.slice output 0 (U32.v call.seal_word)
-
-(* A successful public seal produces a witness over the actual plaintext,
-   state, and ciphertext buffers. A zero return preserves the state. *)
-noextract
-val seal_with_witness : st:stb -> plain:ibuf -> len:U32.t{U32.v len == B.length plain /\ U32.v len <= 16384}
-  -> out:ibuf{B.length out >= U32.v len + 22}
-  -> Stack U32.t
-    (requires fun h -> B.live h st /\ B.live h plain /\ B.live h out /\
-      B.disjoint st plain /\ B.disjoint st out /\ B.disjoint plain out)
-    (ensures fun before word after ->
-      B.modifies (B.loc_union (B.loc_buffer out) (B.loc_buffer st)) before after /\
-      (if word = 0ul then B.as_seq after st == B.as_seq before st
-       else exists (call:measured_seal_call). call.seal_before == before /\ call.seal_after == after /\
-         call.seal_state == st /\ call.seal_plain == plain /\ call.seal_out == out /\ call.seal_word == word))
-
-let seal_with_witness st plain len out =
-  let before = get () in
-  let word = Conn.seal_app st plain len out in
-  let after = get () in
-  if word <> 0ul then (
-    let capture () : Lemma
-      (exists (call:measured_seal_call). call.seal_before == before /\ call.seal_after == after /\
-        call.seal_state == st /\ call.seal_plain == plain /\ call.seal_out == out /\ call.seal_word == word) =
-      let call : measured_seal_call = {
-        seal_before = before; seal_after = after; seal_state = st;
-        seal_plain = plain; seal_out = out; seal_word = word} in
-      FStar.Classical.exists_intro
-        (fun c -> c.seal_before == before /\ c.seal_after == after /\ c.seal_state == st /\
-          c.seal_plain == plain /\ c.seal_out == out /\ c.seal_word == word) call in
-    capture ());
-  word
-
-noextract noeq type measured_close_call = {
-  before: HS.mem;
-  after: HS.mem;
-  state: st:stb{B.live before st /\ B.live after st};
-  output: out:ibuf{B.live after out /\ B.length out >= 24};
-  word: n:U32.t{U32.v n <= 24 /\
-    alert_output before state 1uy 0uy (B.as_seq after output) (U32.v n) after};
-}
-
-noextract let close_call_bytes (call:measured_close_call)
-  : GTot (bytes:Tls.Spec.bytes{S.length bytes == U32.v call.word}) =
-  let output = B.as_seq call.after call.output in
-  S.lemma_len_slice output 0 (U32.v call.word);
-  S.slice output 0 (U32.v call.word)
-
-(* The witness describes the same state and output buffers as the public
-   native call, including its zero-byte protected-close result. *)
-noextract
-val close_with_witness : st:stb -> out:ibuf{B.length out >= 24}
-  -> Stack U32.t
-    (requires fun h -> B.live h st /\ B.live h out /\ B.disjoint st out)
-    (ensures fun before word after ->
-      B.modifies (B.loc_union (B.loc_buffer out) (B.loc_buffer st)) before after /\
-      (exists (call:measured_close_call). call.before == before /\ call.after == after /\
-        call.state == st /\ call.output == out /\ call.word == word))
-
-let close_with_witness st out =
-  let before = get () in
-  let word = Conn.close_notify st out in
-  let after = get () in
-  let capture () : Lemma
-    (exists (call:measured_close_call). call.before == before /\ call.after == after /\
-      call.state == st /\ call.output == out /\ call.word == word) =
-    let call : measured_close_call = {before; after; state = st; output = out; word} in
-    FStar.Classical.exists_intro
-      (fun c -> c.before == before /\ c.after == after /\
-        c.state == st /\ c.output == out /\ c.word == word) call in
-  capture ();
-  word
 
 (* Keep the exact parse witness alive while advancing the server sequence
    and queuing the ciphertext from that same response chunk. *)

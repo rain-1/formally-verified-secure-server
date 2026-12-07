@@ -173,6 +173,7 @@ fn epoll_dispatch_joins_a_blocked_write_to_its_retained_view() {
         chain: Vec::new(),
         key: Box::new(Secret([0; 32])),
         aes_ok: kani::any(),
+        hybrid_required: false,
     };
     unsafe {
         CREDENTIAL = CredentialCase {

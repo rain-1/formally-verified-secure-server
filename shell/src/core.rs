@@ -52,7 +52,7 @@ extern "C" {
         out: *mut u8,
         result: *mut u32,
     );
-    fn Tls_Conn_seal_app(state: *mut u8, plain: *const u8, len: u32, out: *mut u8) -> u32;
+    fn Tls_ReceiveAbi_seal_app(state: *mut u8, plain: *const u8, len: u32, out: *mut u8) -> u32;
     fn Tls_ReceiveAbi_close_notify(state: *mut u8, out: *mut u8) -> u32;
     fn Tls_Credentials_matches(key: *const u8, point: *const u8, len: u32) -> bool;
     fn EverCrypt_AutoConfig2_init();
@@ -304,7 +304,7 @@ impl<'cred> TlsState<'cred> {
         }
         // The array has more than the maximum plaintext length plus 22 bytes.
         let n = unsafe {
-            Tls_Conn_seal_app(
+            Tls_ReceiveAbi_seal_app(
                 self.state.0.as_mut_ptr(),
                 plain.as_ptr(),
                 plain.len() as u32,

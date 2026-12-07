@@ -17,7 +17,6 @@ module Poll = Tls.ReactorPoll
 module PollEpoch = Tls.PollEpoch
 module Prefix = Tls.RecordPrefix
 module Reactor = Tls.Reactor
-module Response = Tls.ResponseEpoch
 module Seq = FStar.Seq
 module Snapshot = Tls.ReactorSnapshot
 module State = Tls.State
@@ -121,7 +120,7 @@ noextract type certify_response_seal (aes:bool) =
   GTot (seal_certificate aes prior report observed stage)
 
 noextract type observe_seal_call =
-  State.state_bytes -> Seq.seq U8.t -> Seq.seq U8.t -> GTot (option Response.measured_seal_call)
+  State.state_bytes -> Seq.seq U8.t -> Seq.seq U8.t -> GTot (option Abi.seal_call)
 
 private noextract let certify_captured_seal (aes:bool) (measure:observe_seal_call)
     (#now:nat) (before:Reactor.state{Reactor.driving before}) (prior:Reactor.observations now before)
@@ -140,7 +139,7 @@ private noextract let certify_captured_seal (aes:bool) (measure:observe_seal_cal
        | Some call ->
            let actual_state = B.as_seq call.seal_before call.seal_state in
            let actual_plain = B.as_seq call.seal_before call.seal_plain in
-           let actual_output = Response.seal_call_bytes call in
+           let actual_output = Abi.seal_call_bytes call in
            if report.seal_word = Some call.seal_word && Seq.eq state actual_state &&
               Seq.eq plain actual_plain && Seq.eq report.output actual_output then (
              Seq.lemma_eq_elim state actual_state;
@@ -182,7 +181,7 @@ noextract type certify_local_close (aes:bool) =
   GTot (close_certificate aes prior report observed stage)
 
 noextract type observe_close_call =
-  State.state_bytes -> Seq.seq U8.t -> GTot (option Response.measured_close_call)
+  State.state_bytes -> Seq.seq U8.t -> GTot (option Abi.close_call)
 
 (* A replay lookup can fail. Only the captured native state and emitted
    bytes of a matching call can extend the application epoch. *)
@@ -202,22 +201,22 @@ private noextract let certify_captured_close (aes:bool) (measure:observe_close_c
       (match measure state output with
        | None -> None
        | Some call ->
-           let actual_state = B.as_seq call.before call.state in
-           let actual_output = Response.close_call_bytes call in
+           let actual_state = B.as_seq call.close_before call.close_state in
+           let actual_output = Abi.close_call_bytes call in
            if Seq.eq state actual_state && Seq.eq output actual_output then (
              Seq.lemma_eq_elim state actual_state;
              Seq.lemma_eq_elim output actual_output;
              Trace.application_history_counts model history;
-             let written = U32.v call.word in
+             let written = U32.v call.close_word in
              let change = Wake.report_local_close model (Reactor.pending_wire prior)
-               call.before call.after call.state call.output written in
-             let next_state = B.as_seq call.after call.state in
+               call.close_before call.close_after call.close_state call.close_output written in
+             let next_state = B.as_seq call.close_after call.close_state in
              let (| time, destination, step, _ |) = observed in
              let Reactor.ApplicationStep #_ #connection event next data = step in
              let recorded = Wake.RecordedApplication #model #now #before #prior #time #state #connection
                event next data change in
              let cert : close_certificate aes prior report observed stage =
-               (| call.word, Epoch.Application model (Some next_state),
+               (| call.close_word, Epoch.Application model (Some next_state),
                  Epoch.ApplicationStep #aes #now #before #prior #time #destination #step
                    model state (Some next_state) recorded (Gate.Unchanged ()) |) in
              Some cert

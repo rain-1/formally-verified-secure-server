@@ -248,6 +248,7 @@ fn flight_retry_retains_exact_bytes_for_the_writable_wake() {
         chain: vec![0; 33],
         key: Box::new(Secret([0; 32])),
         aes_ok: aes,
+        hybrid_required: false,
     };
     unsafe {
         CREDENTIAL = CredentialCase {

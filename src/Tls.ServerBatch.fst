@@ -11,7 +11,6 @@ module Native = Tls.NativeReceive
 module Poll = Tls.ReactorPoll
 module PollEpoch = Tls.PollEpoch
 module Reactor = Tls.Reactor
-module Response = Tls.ResponseEpoch
 module Security = Tls.SecurityTrace
 module Seq = FStar.Seq
 module Snapshot = Tls.ReactorSnapshot
@@ -539,8 +538,8 @@ noextract noeq type positioned_native_observers (aes:bool) = {
 
 noextract noeq type captured_call =
   | CapturedReceive of Abi.receive_call
-  | CapturedSeal of Response.measured_seal_call
-  | CapturedClose of Response.measured_close_call
+  | CapturedSeal of Abi.seal_call
+  | CapturedClose of Abi.close_call
   | CapturedHttp of Http.measured_http_call
 
 noextract noeq type positioned_capture = {
