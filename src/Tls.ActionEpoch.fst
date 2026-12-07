@@ -473,7 +473,8 @@ noextract noeq type observe_http_call = {
 noextract let matches_http_call (sample:parse_callback) (call:Http.measured_http_call) : prop =
   sample.input_span == Some (Http.http_offered_request call) /\
   sample.native_http == Some (Http.http_result_report call) /\
-  sample.selected_spans == Http.http_selected_spans call
+  sample.selected_spans == Http.http_selected_spans call /\
+  (IncompleteHead? sample.parse_status \/ SelectedReply? sample.parse_status)
 
 noextract let check_http_receipt (sample:parse_callback) (call:Http.measured_http_call)
   : GTot (matched:bool{matched ==> matches_http_call sample call}) =
@@ -481,35 +482,24 @@ noextract let check_http_receipt (sample:parse_callback) (call:Http.measured_htt
   | None -> false
   | Some input ->
       let offered = Http.http_offered_request call in
-      if Seq.eq input offered && sample.native_http = Some (Http.http_result_report call) &&
-         sample.selected_spans = Http.http_selected_spans call then (
+      let result = Http.http_result_report call in
+      if Seq.eq input offered && sample.native_http = Some result &&
+         sample.selected_spans = Http.http_selected_spans call && matches_http_result_words sample offered result then (
         Seq.lemma_eq_elim input offered;
         true
       ) else false
 
-noextract noeq type http_parse_evidence (sample:parse_callback) =
-  | MeasuredHttp : call:Http.measured_http_call{matches_http_call sample call} -> http_parse_evidence sample
-  | RejectedHttp : checked:unit{ParserError? sample.parse_status \/ FullIncompleteHead? sample.parse_status} ->
-      http_parse_evidence sample
-
-private noextract let http_evidence_uses_site (#sample:parse_callback) (site:Http.http_site)
-    (evidence:http_parse_evidence sample) : prop =
-  match evidence with
-  | MeasuredHttp call -> Http.http_call_site call == site
-  | RejectedHttp _ -> True
+noextract type http_parse_evidence (sample:parse_callback) =
+  call:Http.measured_http_call{matches_http_call sample call}
 
 private noextract let check_http_call (observe:observe_http_call) (sample:parse_callback)
-  : GTot (option (evidence:http_parse_evidence sample{http_evidence_uses_site observe.site evidence})) =
-  match sample.parse_status with
-  | ParserError | FullIncompleteHead -> Some (RejectedHttp ())
-  | InvalidInputSpan -> None
-  | IncompleteHead | SelectedReply _ ->
-      (match sample.input_span with
+  : GTot (option (evidence:http_parse_evidence sample{Http.http_call_site evidence == observe.site})) =
+  match sample.input_span with
+  | None -> None
+  | Some input ->
+      (match observe.measure input with
        | None -> None
-       | Some input ->
-           (match observe.measure input with
-            | None -> None
-            | Some call -> if check_http_receipt sample call then Some (MeasuredHttp call) else None))
+       | Some call -> if check_http_receipt sample call then Some call else None)
 
 private let parsed_selection_matches (sample:parse_callback) (result:Poll.http_parse_result) : prop =
   match sample.parse_status, sample.selected_spans, result with
@@ -806,7 +796,7 @@ noextract let operation_uses_http_site (#now:nat) (#before:Reactor.state{Reactor
     (#live:Snapshot.iteration) (#completed:Reactor.dispatch_outcome) (site:Http.http_site)
     (sample:operation_sample #now before live completed) : prop =
   match sample with
-  | ParsedRequest _ evidence -> http_evidence_uses_site site evidence
+  | ParsedRequest _ evidence -> Http.http_call_site evidence == site
   | _ -> True
 
 noextract let operation_time (#now:nat) (#before:Reactor.state{Reactor.driving before})
@@ -972,11 +962,8 @@ noextract let decode_operation
 
 noextract let needs_native_report (#now:nat) (#before:Reactor.state)
     (#prior:Reactor.observations now before) (decoded:operation_step prior)
-  : Tot (required:bool{not required ==>
-      Poll.frames_native_action decoded.transition || Poll.drops_native_action decoded.transition}) =
-  match decoded.transition with
-  | Reactor.ApplicationStep App.SealFailed _ _ -> true
-  | step -> not (Poll.frames_native_action step || Poll.drops_native_action step)
+  : Tot (required:bool{required == not (Poll.frames_native_action decoded.transition)}) =
+  not (Poll.frames_native_action decoded.transition)
 
 noextract type native_step_report (aes:bool) (#now:nat) (#before:Reactor.state)
     (prior:Reactor.observations now before) (stage:Epoch.epoch) (decoded:operation_step prior) =
@@ -1226,8 +1213,8 @@ noextract let check_callback_certificate (aes:bool) (#now:nat) (#before:Reactor.
       else true
   | _ -> true
 
-(* Framed and removing steps derive their certificates from the old
-   invariant. A native state change supplies a proof of the exact decoded step. *)
+(* Framed steps derive their certificates from the old invariant. Native
+   actions supply a proof of the exact decoded step, including removal. *)
 noextract let certify_operation
     (aes:bool) (#now:nat) (#before:Reactor.state{Reactor.driving before})
     (prior:Reactor.observations now before) (stage:Epoch.epoch) (current:Epoch.invariant aes prior stage)
@@ -1239,10 +1226,7 @@ noextract let certify_operation
     match native with
     | Some (| measured, final, proof |) ->
         (| final, bind_native_certificate aes prior decoded.observed_at observed measured proof |)
-    | None ->
-        if Poll.frames_native_action decoded.transition then
-          (| stage, framed_observation aes prior stage current observed |)
-        else dropped_observation aes prior stage current observed in
+    | None -> (| stage, framed_observation aes prior stage current observed |) in
   {result_epoch; step_certificate}
 
 noextract type observe_native_action (aes:bool) =
@@ -1317,7 +1301,7 @@ noextract let observe_action_from_native (aes:bool) (receive:observe_receive_cal
                     Some (measured_native_step aes prior stage decoded final witness)
                   else None
               | _, _ -> None)
-         | _ -> None)
+         | Poll.RetiredClose None | Poll.RetiredKeepAlive -> None)
     | WroteQueue _ | ParsedRequest _ _ | HalfClosed _ -> None
 
 noextract let observe_driver_action (aes:bool)

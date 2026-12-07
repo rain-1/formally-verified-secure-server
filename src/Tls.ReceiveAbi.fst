@@ -224,7 +224,8 @@ noextract noeq type close_call = {
   close_after: HS.mem;
   close_state: st:stb{B.live close_before st /\ B.live close_after st};
   close_output: out:ibuf{B.length out >= 24 /\ B.live close_after out};
-  close_word: n:U32.t{U32.v n <= 24 /\
+  close_word: n:U32.t{
+    (if phase_at close_before close_state = 0uy then n == 7ul else n == 0ul \/ n == 24ul) /\
     alert_output close_before close_state 1uy 0uy (B.as_seq close_after close_output) (U32.v n) close_after};
 }
 

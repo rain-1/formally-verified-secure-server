@@ -182,12 +182,22 @@ type http_site = {
 
 noextract type measured_http_call = HTTP.measured_http_call
 
-noextract let http_result_report (call:measured_http_call) : GTot http_call_report = {
-  request_length = call.HTTP.request_size;
-  entry_count = call.HTTP.table_count;
-  blob_length = call.HTTP.blob_size;
-  result_words = B.as_seq call.HTTP.memory call.HTTP.result;
-}
+noextract let http_result_words_valid (report:http_call_report) : Tot bool =
+  let words = report.result_words in
+  let status = S.index words 0 in
+  let received = U32.v report.request_length in
+  let consumed = U32.v (S.index words 1) in
+  (status = 0ul && received < 8192) ||
+  (status = 1ul && 0 < consumed && consumed <= received && U32.v (S.index words 2) <= 512 &&
+    U32.v (S.index words 3) + U32.v (S.index words 4) <= U32.v report.blob_length)
+
+noextract let http_result_report (call:measured_http_call)
+  : GTot (report:http_call_report{http_result_words_valid report}) =
+  HTTP.measured_http_result_bounds call;
+  { request_length = call.HTTP.request_size;
+    entry_count = call.HTTP.table_count;
+    blob_length = call.HTTP.blob_size;
+    result_words = B.as_seq call.HTTP.memory call.HTTP.result }
 
 noextract let http_offered_request (call:measured_http_call) : GTot Spec.bytes =
   B.as_seq call.HTTP.memory call.HTTP.request

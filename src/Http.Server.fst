@@ -1229,6 +1229,15 @@ noextract noeq type measured_http_call = {
     (B.get memory res 0 == 1ul ==> public_reply_report memory request header site_blob table res)};
 }
 
+noextract let measured_http_result_bounds (call:measured_http_call)
+  : Lemma (let h = call.memory in
+      let res = call.result in
+      (B.get h res 0 == 0ul /\ U32.v call.request_size < 8192) \/
+      (B.get h res 0 == 1ul /\ 0 < U32.v (B.get h res 1) /\
+        U32.v (B.get h res 1) <= U32.v call.request_size /\ U32.v (B.get h res 2) <= 512 /\
+        U32.v (B.get h res 3) + U32.v (B.get h res 4) <= U32.v call.blob_size)) =
+  reveal_opaque (`%response) (response call.memory call.request call.header call.table call.result)
+
 (* The receipt identifies the buffers actually supplied at the native ABI. *)
 noextract let captures_http (call:measured_http_call) (before after:HS.mem)
     (req:ibuf) (n:U32.t) (ent:B.buffer U32.t) (count:U32.t)
