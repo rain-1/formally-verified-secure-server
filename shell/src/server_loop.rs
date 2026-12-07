@@ -54,6 +54,25 @@ pub enum ServerObservation<'a, E> {
     Dropped(ShutdownObservation),
 }
 
+fn next_position(position: Option<u128>) -> Option<u128> {
+    position.and_then(|value| value.checked_add(1))
+}
+
+#[cfg(kani)]
+mod position_verification {
+    use super::next_position;
+
+    #[kani::proof]
+    fn reported_position_uses_checked_u128_successor() {
+        let current: Option<u128> = kani::any();
+        let expected = match current {
+            Some(value) if value < u128::MAX => Some(value + 1),
+            _ => None,
+        };
+        assert_eq!(next_position(current), expected);
+    }
+}
+
 pub struct ServerLoop<'cred, S> {
     live: HashMap<u64, Box<Connection<'cred, S>>>,
 }
@@ -78,7 +97,7 @@ impl<'cred, S: ConnectionSocket> ServerLoop<'cred, S> {
         let mut position = Some(0u128);
         let mut report = |observation: ServerObservation<'_, I::Event>| {
             let current = position;
-            position = position.and_then(|value| value.checked_add(1));
+            position = next_position(position);
             observe(current, observation);
         };
         let mut next = 1;

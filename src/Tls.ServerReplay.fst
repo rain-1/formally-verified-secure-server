@@ -18,6 +18,7 @@ module Snap = Site.Snapshot
 module Snapshot = Tls.ReactorSnapshot
 module State = Tls.State
 module Transcript = Tls.PollTranscript
+module UInt = FStar.UInt
 module U32 = FStar.UInt32
 module U128 = FStar.UInt128
 
@@ -35,6 +36,47 @@ noeq type server_callback =
   | Idle of Loop.idle_callback
   | Shutdown : success:bool -> time:U128.t -> server_callback
   | Dropped of Loop.shutdown_callback
+
+noeq type positioned_callback = {
+  reported_position: option U128.t;
+  observation: server_callback;
+}
+
+(* Rust reports a position for every representable index and None after
+   the checked counter overflows. Replay still counts those rows. *)
+let position_matches (index:nat) (reported:option U128.t) : Tot bool =
+  match reported with
+  | Some position -> U128.v position = index
+  | None -> UInt.max_int 128 < index
+
+let next_position (reported:option U128.t) : Tot (option U128.t) =
+  match reported with
+  | Some position ->
+      if U128.v position < UInt.max_int 128 then Some (U128.add position (U128.uint_to_t 1)) else None
+  | None -> None
+
+let next_position_matches (index:nat) (reported:option U128.t{position_matches index reported})
+  : Lemma (position_matches (index + 1) (next_position reported)) = ()
+
+let rec positions_match (input:list positioned_callback) (start:nat)
+  : Tot bool (decreases input) =
+  match input with
+  | [] -> true
+  | event :: rest -> position_matches start event.reported_position && positions_match rest (start + 1)
+
+let flat_callbacks (input:list positioned_callback) : Tot (list server_callback) =
+  List.map (fun event -> event.observation) input
+
+let rec checked_callback_position (start:nat) (input:list positioned_callback{positions_match input start})
+    (offset:nat)
+  : Lemma (ensures (match List.nth input offset with
+      | None -> List.nth (flat_callbacks input) offset == None
+      | Some event -> position_matches (start + offset) event.reported_position /\
+          List.nth (flat_callbacks input) offset == Some event.observation))
+    (decreases input) =
+  match input with
+  | [] -> ()
+  | _ :: rest -> if 0 < offset then checked_callback_position (start + 1) rest (offset - 1)
 
 private let decode_guarded_operation (preceding current:Batch.wake_callback Batch.wake_report)
   : Tot (option (Transcript.guard_sample & Operation.callback_report)) =
@@ -482,6 +524,19 @@ noextract let check_run (aes:bool) (input:list server_callback) (captures:Batch.
       else None
   | _ -> None
 
+(* Only the checked enumeration is erased before flat replay. Its row
+   offsets are then the indices used to select native receipts. *)
+noextract let check_positioned_run (aes:bool) (input:list positioned_callback) (captures:Batch.captured_calls)
+  : GTot (checked:option (run:completed_run aes captures.captured_site (flat_callbacks input){
+      positions_match input 0 /\ starts_with_site aes captures.captured_site (flat_callbacks input)}){
+      Some? checked <==> positions_match input 0 /\
+        Some? (check_run aes (flat_callbacks input) captures)}) =
+  if positions_match input 0 then
+    match check_run aes (flat_callbacks input) captures with
+    | None -> None
+    | Some run -> Some run
+  else None
+
 private let snapshot_of (site:Http.http_site) : Snap.snapshot = {table = site.entries; blob = site.blob}
 
 noextract noeq type run_from_directory (aes:bool) (site:Http.http_site)
@@ -504,3 +559,15 @@ noextract let check_run_from_directory (aes:bool) (startup:list Directory.observ
       (match check_run aes input captures with
        | None -> None
        | Some server -> Some {loaded; server})
+
+noextract let check_positioned_run_from_directory (aes:bool) (startup:list Directory.observation)
+    (input:list positioned_callback) (captures:Batch.captured_calls)
+  : GTot (checked:option (run:run_from_directory aes captures.captured_site startup
+      (flat_callbacks input){positions_match input 0}){
+      Some? checked <==> positions_match input 0 /\
+        Some? (check_run_from_directory aes startup (flat_callbacks input) captures)}) =
+  if positions_match input 0 then
+    match check_run_from_directory aes startup (flat_callbacks input) captures with
+    | None -> None
+    | Some run -> Some run
+  else None
