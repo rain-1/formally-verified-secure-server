@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use crate::connection::ConnectionSocket;
 use crate::connection_events::{clock_now, AcceptedSocket, Interest, LISTENER, POLL_BATCH_CAP};
 use crate::core::{Credentials, Secret, MAX_CHAIN, MAX_PLAINTEXT};
-use crate::server_loop::{ServerIo, ServerLoop, ServerObservation};
+use crate::server_loop::{PositionedServerObservation, ServerIo, ServerLoop};
 use site::{Site, SiteObservation};
 
 struct Settings {
@@ -173,10 +173,7 @@ impl ServerIo for LinuxServer<'_> {
 #[allow(dead_code)] // A caller recording the run can inspect both observation streams.
 enum RunObservation<'a> {
     Site(SiteObservation<'a>),
-    Server {
-        position: Option<u128>,
-        event: ServerObservation<'a, libc::epoll_event>,
-    },
+    Server(PositionedServerObservation<'a, libc::epoll_event>),
 }
 
 fn run(settings: Settings, mut observe: impl FnMut(RunObservation<'_>)) -> io::Result<()> {
@@ -220,7 +217,12 @@ fn run(settings: Settings, mut observe: impl FnMut(RunObservation<'_>)) -> io::R
         credentials.as_ref(),
         &mut events,
         &mut scratch.0,
-        |position, event| observe(RunObservation::Server { position, event }),
+        |position, event| {
+            observe(RunObservation::Server(PositionedServerObservation {
+                position,
+                event,
+            }))
+        },
     )
 }
 

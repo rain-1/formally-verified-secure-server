@@ -22,7 +22,10 @@ use connection_events::{
     SocketReady, ACCEPT_BATCH_CAP, EPOLL_HANGUP, EPOLL_READ, EPOLL_WRITE, LISTENER, POLL_BATCH_CAP,
 };
 use core::CloseBehavior;
-use server_loop::{ServerIo, ServerLoop, ServerObservation};
+use server_loop::{
+    NativeCall, PositionedNativeCall, PositionedServerObservation, ServerIo, ServerLoop,
+    ServerObservation,
+};
 use socket_io::{
     ReadObservation, ReceiveSpans, ReceiveStep, Retirement, TransferObservation, WriteObservation,
 };
@@ -2589,7 +2592,9 @@ fn server_loop_reports_waits_and_shutdown_in_execution_order() {
             &mut scratch,
             |position, event| {
                 assert_eq!(position, Some(trace.len() as u128));
-                trace.push(match event {
+                let observed = PositionedServerObservation { position, event };
+                let receipt = observed.native_call();
+                let label = match observed.event {
                     ServerObservation::Started {
                         entries,
                         blob,
@@ -2666,6 +2671,19 @@ fn server_loop_reports_waits_and_shutdown_in_execution_order() {
                             ..
                         }) => {
                             assert_native_input(native, 1, [0; 4]);
+                            assert_eq!(trace.last(), Some(&"receive guard"));
+                            assert_eq!(
+                                receipt,
+                                Some(PositionedNativeCall {
+                                    position,
+                                    id: 1,
+                                    mask: EPOLL_READ,
+                                    call: NativeCall::Receive {
+                                        input: native.unwrap(),
+                                        fallback_close_word: None,
+                                    },
+                                })
+                            );
                             "native receive"
                         }
                         DispatchObservation::Complete {
@@ -2723,7 +2741,9 @@ fn server_loop_reports_waits_and_shutdown_in_execution_order() {
                         "drop"
                     }
                     other => panic!("unexpected server observation: {other:?}"),
-                });
+                };
+                assert_eq!(receipt.is_some(), label == "native receive");
+                trace.push(label);
             },
         );
         assert_eq!(outcome.err().map(|err| err.kind()), error);

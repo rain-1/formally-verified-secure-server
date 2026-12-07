@@ -148,8 +148,9 @@ verify-shell-tls: verify-pqc-abi verify-shell-startup
 
 verify-shell-dispatch:
 	mkdir -p _build/kani/dispatch
-	$(CARGO_KANI) --manifest-path shell/Cargo.toml --target-dir _build/kani/server-position \
-	  --bin secure-web-server --harness server_loop::position_verification::reported_position_uses_checked_u128_successor
+	$(CARGO_KANI) -Z unstable-options --manifest-path shell/Cargo.toml --target-dir _build/kani/server-position \
+	  --bin secure-web-server --harness server_loop::position_verification --output-format terse \
+	  --cbmc-args --symex-cache-dereferences --arrays-uf-always
 	ulimit -S -s 262144 && \
 	  RUSTFLAGS="$(strip $(RUSTFLAGS) --edition=2021 --cfg=kani_dispatch --check-cfg=cfg(kani_dispatch) --check-cfg=cfg(test))" \
 	  $(KANI) -Z stubbing -Z unstable-options --target-dir _build/kani/dispatch --no-assertion-reach-checks \

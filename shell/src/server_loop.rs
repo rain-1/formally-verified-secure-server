@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::io;
 
 use crate::connection::{
-    dispatch_observed_socket, Connection, ConnectionSocket, SocketPollObservation, TlsIteration,
+    dispatch_observed_socket, Connection, ConnectionSocket, DispatchObservation, DriveObservation,
+    SocketPollObservation, TlsIteration,
 };
 use crate::connection_events::{
     admit_ready, clock_now, poll_event_prefix, run_poll_batch, shutdown_live, sweep_due,
@@ -11,6 +12,8 @@ use crate::connection_events::{
 };
 use crate::core::{Credentials, MAX_PLAINTEXT};
 use crate::site::Site;
+use crate::socket_io::NativeHttpReport;
+use crate::tls_input::NativeInputReport;
 
 pub trait ServerIo {
     type Socket: ConnectionSocket;
@@ -54,23 +57,78 @@ pub enum ServerObservation<'a, E> {
     Dropped(ShutdownObservation),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeCall {
+    Receive {
+        input: NativeInputReport,
+        fallback_close_word: Option<u32>,
+    },
+    Http(NativeHttpReport),
+    Seal(u32),
+    Close(u32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PositionedNativeCall {
+    pub position: Option<u128>,
+    pub id: u64,
+    pub mask: u32,
+    pub call: NativeCall,
+}
+
+#[derive(Debug)]
+#[allow(dead_code)] // The run observer consumes this envelope.
+pub struct PositionedServerObservation<'a, E> {
+    pub position: Option<u128>,
+    pub event: ServerObservation<'a, E>,
+}
+
+#[allow(dead_code)] // The run observer can collect these records for replay.
+impl<E> PositionedServerObservation<'_, E> {
+    pub fn native_call(&self) -> Option<PositionedNativeCall> {
+        let ServerObservation::Socket(SocketPollObservation::Wake {
+            id,
+            mask,
+            observation: DispatchObservation::Drive(operation),
+        }) = &self.event
+        else {
+            return None;
+        };
+        let call = match operation {
+            DriveObservation::ReceiveTls {
+                native,
+                fallback_close_word,
+                ..
+            } => NativeCall::Receive {
+                input: (*native)?,
+                fallback_close_word: *fallback_close_word,
+            },
+            DriveObservation::ParseRequest { native, .. } => NativeCall::Http((*native)?),
+            DriveObservation::SealReply { native_word, .. } => NativeCall::Seal((*native_word)?),
+            DriveObservation::RetireReply { close, .. } => {
+                NativeCall::Close(close.as_ref()?.native_word?)
+            }
+            DriveObservation::Iteration { .. }
+            | DriveObservation::Read { .. }
+            | DriveObservation::WriteTls { .. }
+            | DriveObservation::HalfClose { .. } => return None,
+        };
+        Some(PositionedNativeCall {
+            position: self.position,
+            id: *id,
+            mask: *mask,
+            call,
+        })
+    }
+}
+
 fn next_position(position: Option<u128>) -> Option<u128> {
     position.and_then(|value| value.checked_add(1))
 }
 
 #[cfg(kani)]
 mod position_verification {
-    use super::next_position;
-
-    #[kani::proof]
-    fn reported_position_uses_checked_u128_successor() {
-        let current: Option<u128> = kani::any();
-        let expected = match current {
-            Some(value) if value < u128::MAX => Some(value + 1),
-            _ => None,
-        };
-        assert_eq!(next_position(current), expected);
-    }
+    include!("../verify/server_positions.rs");
 }
 
 pub struct ServerLoop<'cred, S> {
