@@ -178,8 +178,11 @@ noextract noeq type seal_call = {
   seal_state: st:stb{B.live seal_before st /\ B.live seal_after st};
   seal_plain: plain:ibuf{B.live seal_before plain /\ B.length plain <= 16384};
   seal_out: out:ibuf{B.live seal_after out /\ B.length out >= B.length seal_plain + 22};
-  seal_word: n:U32.t{Conn.successful_application_seal seal_before seal_after
-    seal_state seal_plain seal_out (U32.v n)};
+  seal_word: n:U32.t{
+    if n = 0ul then
+      ~(write_record_ready (B.as_seq seal_before seal_state)) /\
+      B.as_seq seal_after seal_state == B.as_seq seal_before seal_state
+    else Conn.successful_application_seal seal_before seal_after seal_state seal_plain seal_out (U32.v n)};
 }
 
 noextract let captures_seal (call:seal_call) (before after:HS.mem) (st:stb)
@@ -201,20 +204,19 @@ val seal_app : st:stb -> plain:ibuf -> len:U32.t{U32.v len == B.length plain /\ 
     (ensures fun before word after ->
       B.modifies (B.loc_union (B.loc_buffer out) (B.loc_buffer st)) before after /\
       (word <> 0ul <==> write_record_ready (B.as_seq before st)) /\
-      (if word = 0ul then B.as_seq after st == B.as_seq before st
-       else exists (call:seal_call). captures_seal call before after st plain out word))
+      (word = 0ul ==> B.as_seq after st == B.as_seq before st) /\
+      (exists (call:seal_call). captures_seal call before after st plain out word))
 
 let seal_app st plain len out =
   let before = get () in
   let word = Conn.seal_app st plain len out in
   let after = get () in
   let capture () : Lemma
-    (requires word <> 0ul)
-    (ensures exists (call:seal_call). captures_seal call before after st plain out word) =
+    (exists (call:seal_call). captures_seal call before after st plain out word) =
     let call : seal_call = {seal_before = before; seal_after = after; seal_state = st;
       seal_plain = plain; seal_out = out; seal_word = word} in
     FStar.Classical.exists_intro (fun c -> captures_seal c before after st plain out word) call in
-  FStar.Classical.move_requires capture ();
+  capture ();
   word
 
 noextract noeq type close_call = {

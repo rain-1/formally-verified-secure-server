@@ -143,9 +143,10 @@ private noextract let seal_capture_matches (live:Snapshot.iteration) (report:Pol
   match report.plaintext with
   | None -> false
   | Some plain ->
-      0 < Snapshot.response_remaining live && report.seal_ok && Poll.check_staged_response live report &&
+      0 < Snapshot.response_remaining live && Poll.check_staged_response live report &&
       output_state_matches live call.seal_before call.seal_state && report.seal_word = Some call.seal_word &&
-      Seq.eq plain (B.as_seq call.seal_before call.seal_plain) && Seq.eq report.output (Abi.seal_call_bytes call)
+      report.seal_ok = (call.seal_word <> 0ul) && Seq.eq plain (B.as_seq call.seal_before call.seal_plain) &&
+      Seq.eq report.output (Abi.seal_call_bytes call)
 
 private noextract let close_capture_matches (live:Snapshot.iteration) (report:Poll.retirement_callback)
     (call:Abi.close_call) : GTot bool =
@@ -183,7 +184,7 @@ noextract type matched_output (input:list server_callback) (captures:Batch.captu
   entry:(capture:Batch.positioned_capture{capture.callback_position == position}){
     captures.capture_at position == Some entry /\ output_capture_matches input entry}
 
-(* A successful seal or close uses the receipt at its own operation row. *)
+(* A seal or close uses the receipt at its own operation row. *)
 noextract let check_output_at (input:list server_callback) (captures:Batch.captured_calls) (position:nat)
   : GTot (option (matched_output input captures position)) =
   match captures.capture_at position with

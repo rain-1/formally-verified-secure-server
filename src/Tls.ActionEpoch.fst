@@ -140,7 +140,7 @@ private noextract let certify_captured_seal (aes:bool) (measure:observe_seal_cal
            let actual_state = B.as_seq call.seal_before call.seal_state in
            let actual_plain = B.as_seq call.seal_before call.seal_plain in
            let actual_output = Abi.seal_call_bytes call in
-           if report.seal_word = Some call.seal_word && Seq.eq state actual_state &&
+           if call.seal_word <> 0ul && report.seal_word = Some call.seal_word && Seq.eq state actual_state &&
               Seq.eq plain actual_plain && Seq.eq report.output actual_output then (
              Seq.lemma_eq_elim state actual_state;
              Seq.lemma_eq_elim plain actual_plain;
@@ -971,8 +971,12 @@ noextract let decode_operation
   {observed_at; destination; transition; following}
 
 noextract let needs_native_report (#now:nat) (#before:Reactor.state)
-    (#prior:Reactor.observations now before) (decoded:operation_step prior) : Tot bool =
-  not (Poll.frames_native_action decoded.transition || Poll.drops_native_action decoded.transition)
+    (#prior:Reactor.observations now before) (decoded:operation_step prior)
+  : Tot (required:bool{not required ==>
+      Poll.frames_native_action decoded.transition || Poll.drops_native_action decoded.transition}) =
+  match decoded.transition with
+  | Reactor.ApplicationStep App.SealFailed _ _ -> true
+  | step -> not (Poll.frames_native_action step || Poll.drops_native_action step)
 
 noextract type native_step_report (aes:bool) (#now:nat) (#before:Reactor.state)
     (prior:Reactor.observations now before) (stage:Epoch.epoch) (decoded:operation_step prior) =
@@ -1259,6 +1263,23 @@ private noextract let measured_native_step (aes:bool) (#now:nat) (#before:Reacto
   (match decoded.transition with | Reactor.HandshakeStep _ _ _ | Reactor.ApplicationStep _ _ _ -> ());
   (| measured, final, witness |)
 
+private noextract let check_failed_seal (state:State.state_bytes) (plain:Seq.seq U8.t)
+    (report:Poll.staged_response) (call:Abi.seal_call)
+  : GTot (matched:bool{matched ==>
+      call.seal_word == 0ul /\ report.seal_word == Some 0ul /\
+      B.as_seq call.seal_before call.seal_state == state /\
+      B.as_seq call.seal_after call.seal_state == state /\
+      B.as_seq call.seal_before call.seal_plain == plain /\
+      ~(State.write_record_ready state)}) =
+  let actual_state = B.as_seq call.seal_before call.seal_state in
+  let actual_plain = B.as_seq call.seal_before call.seal_plain in
+  if call.seal_word = 0ul && report.seal_word = Some 0ul &&
+     Seq.eq state actual_state && Seq.eq plain actual_plain then (
+    Seq.lemma_eq_elim state actual_state;
+    Seq.lemma_eq_elim plain actual_plain;
+    true
+  ) else false
+
 (* Each witness must agree with the callback and the current native epoch. *)
 noextract let observe_action_from_native (aes:bool) (receive:observe_receive_call)
     (seal:observe_seal_call) (close:observe_close_call)
@@ -1268,12 +1289,22 @@ noextract let observe_action_from_native (aes:bool) (receive:observe_receive_cal
     | ReceivedRecord received ->
         certify_captured_receive aes receive before prior live completed received stage current
     | StagedResponse report ->
+        let observed = Poll.apply_observed_response_seal_report before prior live now report in
         if report.seal_ok then
-          let observed = Poll.apply_observed_response_seal_report before prior live now report in
           (match certify_captured_seal aes seal before prior live now report observed stage current with
            | Some (| _, final, witness |) -> Some (measured_native_step aes prior stage decoded final witness)
            | None -> None)
-        else None
+        else
+          (match Epoch.native_snapshot stage, report.plaintext with
+           | Some state, Some plain ->
+               (match seal state plain report.output with
+                | Some call ->
+                    if check_failed_seal state plain report call then
+                      let (| final, witness |) = dropped_observation aes prior stage current observed in
+                      Some (measured_native_step aes prior stage decoded final witness)
+                    else None
+                | None -> None)
+           | _, _ -> None)
     | RetiredResponse retired ->
         let Some report = Poll.retirement_from_callback retired in
         (match report.retirement with
